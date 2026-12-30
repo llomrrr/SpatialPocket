@@ -21,16 +21,14 @@ struct BrowserTab: Identifiable, Equatable {
     let id = UUID()
     var title: String
     var urlString: String
-    var offset: CGSize = .zero
-    var scaleMultiplier: CGFloat = 1.0
 }
 
 final class AppState: ObservableObject {
     @Published var tabs: [BrowserTab] = [
-        BrowserTab(title: "YouTube", urlString: "https://www.youtube.com")
+        BrowserTab(title: "DuckDuckGo", urlString: "https://duckduckgo.com")
     ]
     @Published var activeTabID: UUID?
-    @Published var urlBarText: String = "https://www.youtube.com"
+    @Published var urlBarText: String = "https://duckduckgo.com"
     @Published var environmentMode: EnvironmentMode = .passthrough
     @Published var immersionDim: Double = 0.0
     @Published var isPinned: Bool = true
@@ -58,7 +56,7 @@ final class AppState: ObservableObject {
             target = "https://" + trimmed
         } else {
             let q = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-            target = "https://www.google.com/search?q=\(q)"
+            target = "https://duckduckgo.com/?q=\(q)"
         }
 
         tabs[idx].urlString = target
@@ -68,9 +66,8 @@ final class AppState: ObservableObject {
         }
     }
 
-    func addTab(title: String = "Google", url: String = "https://www.google.com") {
-        let offsetStep = CGFloat(tabs.count % 3 - 1) * 40
-        let tab = BrowserTab(title: title, urlString: url, offset: CGSize(width: offsetStep, height: 0))
+    func addTab(title: String = "DuckDuckGo", url: String = "https://duckduckgo.com") {
+        let tab = BrowserTab(title: title, urlString: url)
         tabs.append(tab)
         activeTabID = tab.id
         urlBarText = url

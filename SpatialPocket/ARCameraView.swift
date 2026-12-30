@@ -1,148 +1,306 @@
 ﻿import SwiftUI
 import ARKit
 import SceneKit
+import WebKit
 
-struct SpatialPose {
-    var center: CGPoint = CGPoint(x: 420, y: 200)
-    var scale: CGFloat = 1.0
-    var yawDegrees: Double = 0.0
-    var pitchDegrees: Double = 0.0
-    var inFront: Bool = true
-}
+final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate {
+    let arView = ARSCNView()
+    let webContainer = UIView()
+    let webView: WKWebView
 
-struct ARCameraView: UIViewRepresentable {
-    @Binding var pose: SpatialPose
-    var recenterTrigger: Int
-    var isPinned: Bool
-    var baseWidth: CGFloat
+    private var worldAnchor: ARAnchor?
+    private let screenWidthMeters: Float = 0.96
+    private let baseWidth: CGFloat = 580
+    private let baseHeight: CGFloat = 336
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
+    var isPinned: Bool = true
+    var lastRecenter: Int = 0
+    var lastURL: String = ""
+    var lastReload: Int = 0
+    var lastBack: Int = 0
+    var onURLChanged: ((String) -> Void)?
 
-    func makeUIView(context: Context) -> ARSCNView {
-        let arView = ARSCNView(frame: .zero)
+    let dimOverlay = UIView()
+    private var cinemaGradient: CAGradientLayer?
+
+    override init(frame: CGRect) {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsPictureInPictureMediaPlayback = true
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
+
+        self.webView = WKWebView(frame: .zero, configuration: config)
+        super.init(frame: frame)
+
+        // 1. ARSCNView
+        arView.frame = bounds
+        arView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         arView.automaticallyUpdatesLighting = false
         arView.rendersContinuously = true
-        arView.session.delegate = context.coordinator
+        arView.session.delegate = self
+        addSubview(arView)
 
-        let config = ARWorldTrackingConfiguration()
-        config.planeDetection = []
-        arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        // 2. Environment isolation overlay
+        dimOverlay.frame = bounds
+        dimOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        dimOverlay.isUserInteractionEnabled = false
+        dimOverlay.backgroundColor = .clear
+        addSubview(dimOverlay)
 
-        context.coordinator.arView = arView
-        return arView
-    }
+        // 3. Hardware-accelerated native WKWebView container in UIKit
+        webContainer.bounds = CGRect(x: 0, y: 0, width: baseWidth, height: baseHeight)
+        webContainer.layer.cornerRadius = 18
+        webContainer.layer.borderWidth = 1.4
+        webContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.55).cgColor
+        webContainer.clipsToBounds = true
+        webContainer.backgroundColor = .black
 
-    func updateUIView(_ uiView: ARSCNView, context: Context) {
-        context.coordinator.parent = self
-        if context.coordinator.lastRecenter != recenterTrigger {
-            context.coordinator.lastRecenter = recenterTrigger
-            context.coordinator.recenterAnchor()
+        webView.frame = webContainer.bounds
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.navigationDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        webView.backgroundColor = .black
+        webView.scrollView.backgroundColor = .black
+        webContainer.addSubview(webView)
+        addSubview(webContainer)
+
+        // Start ARKit World Tracking + LiDAR + Highest FPS (60fps on iPhone Pro)
+        let arConfig = ARWorldTrackingConfiguration()
+        arConfig.planeDetection = [.horizontal, .vertical]
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            arConfig.sceneReconstruction = .mesh
         }
-    }
-
-    class Coordinator: NSObject, ARSessionDelegate {
-        var parent: ARCameraView
-        weak var arView: ARSCNView?
-
-        var anchorPos: simd_float3?
-        var anchorForward: simd_float3 = simd_float3(0, 0, -1)
-        var anchorRight: simd_float3 = simd_float3(1, 0, 0)
-        var anchorUp: simd_float3 = simd_float3(0, 1, 0)
-        var lastRecenter: Int = 0
-        private let screenPhysicalWidthMeters: Float = 0.92
-
-        // Smooth EMA filter state
-        private var smoothedCenter: CGPoint?
-        private var smoothedScale: CGFloat = 1.0
-        private var smoothedYaw: Double = 0.0
-        private var smoothedPitch: Double = 0.0
-
-        init(_ parent: ARCameraView) {
-            self.parent = parent
-        }
-
-        func recenterAnchor() {
-            guard let frame = arView?.session.currentFrame else { return }
-            let t = frame.camera.transform
-            let camPos = simd_float3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
-            let forward = simd_normalize(-simd_float3(t.columns.2.x, t.columns.2.y, t.columns.2.z))
-
-            // Keep window upright with gravity (world Y up) so it feels glued to the wall
-            let worldUp = simd_float3(0, 1, 0)
-            let flatForward = simd_length(simd_float3(forward.x, 0, forward.z)) > 0.05
-                ? simd_normalize(simd_float3(forward.x, 0, forward.z))
-                : forward
-            anchorForward = flatForward
-            anchorRight = simd_normalize(simd_cross(flatForward, worldUp))
-            anchorUp = worldUp
-            anchorPos = camPos + forward * 1.18
-            smoothedCenter = nil
-        }
-
-        func session(_ session: ARSession, didUpdate frame: ARFrame) {
-            guard let arView = arView, arView.bounds.width > 10 else { return }
-            if anchorPos == nil { recenterAnchor() }
-
-            guard parent.isPinned, let pos = anchorPos else {
-                let c = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY - 8)
-                DispatchQueue.main.async {
-                    self.parent.pose = SpatialPose(center: c, scale: 1.0, yawDegrees: 0, pitchDegrees: 0, inFront: true)
+        arConfig.worldAlignment = .gravity
+        if let bestFormat = ARWorldTrackingConfiguration.supportedVideoFormats
+            .sorted(by: {
+                if $0.framesPerSecond != $1.framesPerSecond {
+                    return $0.framesPerSecond > $1.framesPerSecond
                 }
-                return
-            }
+                return $0.imageResolution.width > $1.imageResolution.width
+            }).first {
+            arConfig.videoFormat = bestFormat
+            arView.preferredFramesPerSecond = bestFormat.framesPerSecond
+        }
+        arView.session.run(arConfig, options: [.resetTracking, .removeExistingAnchors])
+    }
 
-            let t = frame.camera.transform
-            let camPos = simd_float3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
-            let camForward = simd_normalize(-simd_float3(t.columns.2.x, t.columns.2.y, t.columns.2.z))
-            let toAnchor = pos - camPos
-            let dist = max(0.35, simd_length(toAnchor))
-            let inFront = simd_dot(camForward, toAnchor) > 0.15
+    required init?(coder: NSCoder) { fatalError() }
 
-            let pCenter = arView.projectPoint(SCNVector3(pos.x, pos.y, pos.z))
-            let left3D = pos - anchorRight * (screenPhysicalWidthMeters * 0.5)
-            let right3D = pos + anchorRight * (screenPhysicalWidthMeters * 0.5)
-            let pLeft = arView.projectPoint(SCNVector3(left3D.x, left3D.y, left3D.z))
-            let pRight = arView.projectPoint(SCNVector3(right3D.x, right3D.y, right3D.z))
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        cinemaGradient?.frame = bounds
+        if !isPinned {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            webContainer.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            webContainer.layer.transform = CATransform3DIdentity
+            webContainer.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            CATransaction.commit()
+        }
+    }
 
-            let pixelWidth = hypot(CGFloat(pRight.x - pLeft.x), CGFloat(pRight.y - pLeft.y))
-            let rawScale = min(1.55, max(0.45, pixelWidth / max(1, parent.baseWidth)))
+    func applyEnvironment(_ mode: EnvironmentMode, dim: Double) {
+        cinemaGradient?.removeFromSuperlayer()
+        cinemaGradient = nil
+        switch mode {
+        case .passthrough:
+            dimOverlay.backgroundColor = UIColor.black.withAlphaComponent(dim)
+        case .blackout:
+            dimOverlay.backgroundColor = .black
+        case .cinema:
+            dimOverlay.backgroundColor = .black
+            let grad = CAGradientLayer()
+            grad.type = .radial
+            grad.colors = [
+                UIColor.systemIndigo.withAlphaComponent(0.35).cgColor,
+                UIColor.black.cgColor
+            ]
+            grad.startPoint = CGPoint(x: 0.5, y: 0.5)
+            grad.endPoint = CGPoint(x: 1.0, y: 1.0)
+            grad.frame = dimOverlay.bounds
+            dimOverlay.layer.addSublayer(grad)
+            cinemaGradient = grad
+        }
+    }
 
-            // Compute 3D perspective angle between camera view direction and anchor normal
-            let dirToCam = simd_normalize(camPos - pos)
-            let yawRad = asin(max(-0.85, min(0.85, simd_dot(dirToCam, anchorRight))))
-            let pitchRad = asin(max(-0.7, min(0.7, simd_dot(dirToCam, anchorUp))))
-            let rawYaw = Double(yawRad) * 180.0 / .pi * -0.92
-            let rawPitch = Double(pitchRad) * 180.0 / .pi * 0.72
+    func recenterAnchor() {
+        guard let frame = arView.session.currentFrame else { return }
+        if let old = worldAnchor {
+            arView.session.remove(anchor: old)
+        }
+        let cam = frame.camera.transform
+        let camPos = simd_float3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
+        let forward = simd_normalize(-simd_float3(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z))
 
-            let rawCenter = CGPoint(x: CGFloat(pCenter.x), y: CGFloat(pCenter.y))
-            let alpha: CGFloat = 0.28 // Smooth low-pass filter to kill micro-jitter
+        let flatForwardRaw = simd_float3(forward.x, 0, forward.z)
+        let flatForward = simd_length(flatForwardRaw) > 0.05 ? simd_normalize(flatForwardRaw) : forward
+        let worldUp = simd_float3(0, 1, 0)
+        let right = simd_normalize(simd_cross(flatForward, worldUp))
+        let pos = camPos + forward * 1.15
 
-            let c: CGPoint
-            if let prev = smoothedCenter {
-                c = CGPoint(
-                    x: prev.x + (rawCenter.x - prev.x) * alpha,
-                    y: prev.y + (rawCenter.y - prev.y) * alpha
-                )
-            } else {
-                c = rawCenter
-            }
-            smoothedCenter = c
-            smoothedScale += (rawScale - smoothedScale) * alpha
-            smoothedYaw += (rawYaw - smoothedYaw) * Double(alpha)
-            smoothedPitch += (rawPitch - smoothedPitch) * Double(alpha)
+        let anchorTransform = simd_float4x4(
+            simd_float4(right.x, right.y, right.z, 0),
+            simd_float4(worldUp.x, worldUp.y, worldUp.z, 0),
+            simd_float4(-flatForward.x, -flatForward.y, -flatForward.z, 0),
+            simd_float4(pos.x, pos.y, pos.z, 1)
+        )
+        let anchor = ARAnchor(name: "SpatialWindow", transform: anchorTransform)
+        worldAnchor = anchor
+        arView.session.add(anchor: anchor)
+    }
 
-            let finalPose = SpatialPose(
-                center: c,
-                scale: smoothedScale,
-                yawDegrees: smoothedYaw,
-                pitchDegrees: smoothedPitch,
-                inFront: inFront && dist < 8.0
-            )
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        if worldAnchor == nil {
+            recenterAnchor()
+        }
+        guard isPinned, let anchor = worldAnchor else {
             DispatchQueue.main.async {
-                self.parent.pose = finalPose
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.webContainer.isHidden = false
+                self.webContainer.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+                self.webContainer.layer.transform = CATransform3DIdentity
+                self.webContainer.center = CGPoint(x: self.bounds.midX, y: self.bounds.midY)
+                CATransaction.commit()
             }
+            return
+        }
+
+        let model = anchor.transform
+        let pos = simd_float3(model.columns.3.x, model.columns.3.y, model.columns.3.z)
+        let right = simd_float3(model.columns.0.x, model.columns.0.y, model.columns.0.z)
+        let up = simd_float3(model.columns.1.x, model.columns.1.y, model.columns.1.z)
+
+        let cam = frame.camera.transform
+        let camPos = simd_float3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
+        let camForward = simd_normalize(-simd_float3(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z))
+        if simd_dot(camForward, pos - camPos) <= 0.12 {
+            DispatchQueue.main.async { self.webContainer.isHidden = true }
+            return
+        }
+
+        let hw = screenWidthMeters * 0.5
+        let hh = hw * Float(baseHeight / baseWidth)
+
+        let tl = arView.projectPoint(SCNVector3(pos - right * hw + up * hh))
+        let tr = arView.projectPoint(SCNVector3(pos + right * hw + up * hh))
+        let bl = arView.projectPoint(SCNVector3(pos - right * hw - up * hh))
+        let br = arView.projectPoint(SCNVector3(pos + right * hw - up * hh))
+
+        let quad: [CGPoint] = [
+            CGPoint(x: CGFloat(tl.x), y: CGFloat(tl.y)),
+            CGPoint(x: CGFloat(tr.x), y: CGFloat(tr.y)),
+            CGPoint(x: CGFloat(br.x), y: CGFloat(br.y)),
+            CGPoint(x: CGFloat(bl.x), y: CGFloat(bl.y))
+        ]
+
+        guard let matrix = Self.computePerspectiveTransform(width: baseWidth, height: baseHeight, to: quad) else { return }
+
+        DispatchQueue.main.async {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.webContainer.isHidden = false
+            self.webContainer.layer.anchorPoint = CGPoint(x: 0, y: 0)
+            self.webContainer.layer.position = .zero
+            self.webContainer.layer.transform = matrix
+            CATransaction.commit()
+        }
+    }
+
+    private static func computePerspectiveTransform(width w: CGFloat, height h: CGFloat, to q: [CGPoint]) -> CATransform3D? {
+        let sx: [Double] = [0, Double(w), Double(w), 0]
+        let sy: [Double] = [0, 0, Double(h), Double(h)]
+        let dx = q.map { Double($0.x) }
+        let dy = q.map { Double($0.y) }
+
+        var A = [[Double]](repeating: [Double](repeating: 0, count: 9), count: 8)
+        for i in 0..<4 {
+            A[2*i]   = [sx[i], sy[i], 1, 0, 0, 0, -dx[i]*sx[i], -dx[i]*sy[i], dx[i]]
+            A[2*i+1] = [0, 0, 0, sx[i], sy[i], 1, -dy[i]*sx[i], -dy[i]*sy[i], dy[i]]
+        }
+
+        for i in 0..<8 {
+            var pivot = i
+            for r in (i+1)..<8 where abs(A[r][i]) > abs(A[pivot][i]) { pivot = r }
+            guard abs(A[pivot][i]) > 1e-10 else { return nil }
+            A.swapAt(i, pivot)
+            let div = A[i][i]
+            for c in i..<9 { A[i][c] /= div }
+            for r in 0..<8 where r != i {
+                let factor = A[r][i]
+                for c in i..<9 { A[r][c] -= factor * A[i][c] }
+            }
+        }
+
+        let h11 = A[0][8], h12 = A[1][8], h13 = A[2][8]
+        let h21 = A[3][8], h22 = A[4][8], h23 = A[5][8]
+        let h31 = A[6][8], h32 = A[7][8]
+
+        var t = CATransform3DIdentity
+        t.m11 = CGFloat(h11); t.m12 = CGFloat(h21); t.m13 = 0; t.m14 = CGFloat(h31)
+        t.m21 = CGFloat(h12); t.m22 = CGFloat(h22); t.m23 = 0; t.m24 = CGFloat(h32)
+        t.m31 = 0;            t.m32 = 0;            t.m33 = 1; t.m34 = 0
+        t.m41 = CGFloat(h13); t.m42 = CGFloat(h23); t.m43 = 0; t.m44 = 1
+        return t
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let scheme = navigationAction.request.url?.scheme?.lowercased(),
+           scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let url = webView.url?.absoluteString {
+            lastURL = url
+            onURLChanged?(url)
+        }
+    }
+}
+
+struct SpatialARView: UIViewRepresentable {
+    var urlString: String
+    var reloadTrigger: Int
+    var backTrigger: Int
+    var recenterTrigger: Int
+    var isPinned: Bool
+    var environmentMode: EnvironmentMode
+    var immersionDim: Double
+    var onURLChanged: (String) -> Void
+
+    func makeUIView(context: Context) -> SpatialAREngineView {
+        let view = SpatialAREngineView(frame: .zero)
+        view.onURLChanged = onURLChanged
+        view.lastURL = urlString
+        if let url = URL(string: urlString) {
+            view.webView.load(URLRequest(url: url))
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: SpatialAREngineView, context: Context) {
+        uiView.isPinned = isPinned
+        uiView.applyEnvironment(environmentMode, dim: immersionDim)
+
+        if uiView.lastRecenter != recenterTrigger {
+            uiView.lastRecenter = recenterTrigger
+            uiView.recenterAnchor()
+        }
+        if uiView.lastURL != urlString, let url = URL(string: urlString) {
+            uiView.lastURL = urlString
+            uiView.webView.load(URLRequest(url: url))
+        }
+        if uiView.lastReload != reloadTrigger {
+            uiView.lastReload = reloadTrigger
+            uiView.webView.reload()
+        }
+        if uiView.lastBack != backTrigger {
+            uiView.lastBack = backTrigger
+            if uiView.webView.canGoBack { uiView.webView.goBack() }
         }
     }
 }
