@@ -1,34 +1,39 @@
-﻿import SwiftUI
+import SwiftUI
+import UIKit
 import ARKit
 import SceneKit
 import WebKit
+import simd
 
-final class SpatialAREngineView: UIView, WKNavigationDelegate {
-    let arView = ARSCNView()
-    let webContainer = UIView()
-    let webView: WKWebView
+final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate, WKUIDelegate {
+    private let arView = ARSCNView(frame: .zero)
+    private let dimOverlay = UIView(frame: .zero)
+    private let cinemaGradient = CAGradientLayer()
+    private let webContainer = UIView(frame: .zero)
+    private let webView: WKWebView
 
     private var displayLink: CADisplayLink?
-    private var worldAnchor: ARAnchor?
-    private var lastQuad: [CGPoint]?
-    private let deadbandPoints: CGFloat = 0.45
-    private let screenWidthMeters: Float = 0.96
+    private var windowAnchor: ARAnchor?
+    private var isPinned: Bool = true
+    private var handTrackingEnabled: Bool = false
+    private weak var handTracker: HandTracker?
+
     private let baseWidth: CGFloat = 580
     private let baseHeight: CGFloat = 336
+    private let screenWidthMeters: Float = 0.96
+    private let deadbandPoints: CGFloat = 0.45
 
-    let handTracker = HandTracker()
-    var handTrackingEnabled: Bool = false
+    private var lastCorners: [CGPoint] = []
+    private var lastNavigationToken: Int = -1
+    private var lastRecenterTrigger: Int = 0
+    private var lastBackTrigger: Int = 0
+    private var lastForwardTrigger: Int = 0
+    private var lastReloadTrigger: Int = 0
+    private var hasPlacedInitialAnchor = false
+    private var sessionStarted = false
+
+    var onNavigationState: ((Bool, Bool, Bool, String?) -> Void)?
     var onOpenPalm: (() -> Void)?
-
-    var isPinned: Bool = true
-    var lastRecenter: Int = 0
-    var lastNavToken: Int = -1
-    var lastReload: Int = 0
-    var lastBack: Int = 0
-    var onURLChanged: ((String) -> Void)?
-
-    let dimOverlay = UIView()
-    private var cinemaGradient: CAGradientLayer?
 
     override init(frame: CGRect) {
         let config = WKWebViewConfiguration()
@@ -40,331 +45,451 @@ final class SpatialAREngineView: UIView, WKNavigationDelegate {
 
         self.webView = WKWebView(frame: .zero, configuration: config)
         super.init(frame: frame)
-        backgroundColor = .black
 
-        arView.frame = bounds
-        arView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backgroundColor = .black
+        clipsToBounds = true
+
+        arView.backgroundColor = .black
+        arView.clipsToBounds = true
+        arView.autoenablesDefaultLighting = false
         arView.automaticallyUpdatesLighting = false
-        arView.rendersContinuously = true
-        arView.contentScaleFactor = UIScreen.main.scale
+        arView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        arView.session.delegate = self
         addSubview(arView)
 
-        dimOverlay.frame = bounds
-        dimOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        dimOverlay.isUserInteractionEnabled = false
         dimOverlay.backgroundColor = .clear
+        dimOverlay.isUserInteractionEnabled = false
+        dimOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        cinemaGradient.type = .radial
+        cinemaGradient.colors = [
+            UIColor(red: 0.08, green: 0.09, blue: 0.22, alpha: 0.92).cgColor,
+            UIColor(red: 0.02, green: 0.02, blue: 0.06, alpha: 0.98).cgColor
+        ]
+        cinemaGradient.startPoint = CGPoint(x: 0.5, y: 0.45)
+        cinemaGradient.endPoint = CGPoint(x: 1.0, y: 1.0)
+        cinemaGradient.isHidden = true
+        dimOverlay.layer.addSublayer(cinemaGradient)
         addSubview(dimOverlay)
 
+        webContainer.backgroundColor = UIColor(white: 0.08, alpha: 0.95)
+        webContainer.clipsToBounds = true
+        webContainer.layer.anchorPoint = .zero
+        webContainer.layer.position = .zero
         webContainer.bounds = CGRect(x: 0, y: 0, width: baseWidth, height: baseHeight)
         webContainer.layer.cornerRadius = 24
         webContainer.layer.borderWidth = 1.1
         webContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.42).cgColor
-        webContainer.layer.allowsEdgeAntialiasing = true
-        webContainer.layer.contentsScale = UIScreen.main.scale
         webContainer.layer.minificationFilter = .trilinear
         webContainer.layer.magnificationFilter = .trilinear
-        webContainer.clipsToBounds = true
-        webContainer.backgroundColor = .black
+        webContainer.layer.contentsScale = UIScreen.main.scale
+        webContainer.isHidden = true
 
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
         webView.frame = webContainer.bounds
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
-        webView.allowsBackForwardNavigationGestures = true
-        webView.layer.contentsScale = UIScreen.main.scale
-        webView.backgroundColor = .black
-        webView.scrollView.backgroundColor = .black
+        webView.uiDelegate = self
         webContainer.addSubview(webView)
         addSubview(webContainer)
 
-        let arConfig = ARWorldTrackingConfiguration()
-        arConfig.planeDetection = [.horizontal, .vertical]
-        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
-            arConfig.sceneReconstruction = .mesh
-        }
-        arConfig.worldAlignment = .gravity
-        arConfig.isLightEstimationEnabled = false
-        arConfig.isAutoFocusEnabled = true
-        if let bestFormat = ARWorldTrackingConfiguration.supportedVideoFormats
-            .sorted(by: {
-                if $0.framesPerSecond != $1.framesPerSecond {
-                    return $0.framesPerSecond > $1.framesPerSecond
-                }
-                return $0.imageResolution.width > $1.imageResolution.width
-            }).first {
-            arConfig.videoFormat = bestFormat
-            arView.preferredFramesPerSecond = bestFormat.framesPerSecond
-        } else {
-            arView.preferredFramesPerSecond = 60
-        }
-        arView.session.run(arConfig, options: [.resetTracking, .removeExistingAnchors])
-
-        let link = CADisplayLink(target: self, selector: #selector(syncWindowTransform))
-        link.preferredFramesPerSecond = 60
-        link.add(to: .main, forMode: .common)
-        self.displayLink = link
-
-        handTracker.onPinchDown = { [weak self] pt in self?.simulateTap(at: pt) }
-        handTracker.onOpenPalm = { [weak self] in self?.onOpenPalm?() }
+        startDisplayLink()
     }
 
-    required init?(coder: NSCoder) { fatalError() }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     deinit {
-        displayLink?.invalidate()
+        stopDisplayLink()
         arView.session.pause()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        cinemaGradient?.frame = bounds
-        if !isPinned {
-            applyUnpinnedCenter()
+        arView.frame = bounds
+        dimOverlay.frame = bounds
+        cinemaGradient.frame = dimOverlay.bounds
+
+        if !sessionStarted && bounds.width > 10 && bounds.height > 10 {
+            startARSession()
         }
     }
 
-    private func applyUnpinnedCenter() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        webContainer.isHidden = false
-        webContainer.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        webContainer.layer.transform = CATransform3DIdentity
-        webContainer.center = CGPoint(x: bounds.midX, y: bounds.midY)
-        CATransaction.commit()
+    func attach(handTracker: HandTracker) {
+        self.handTracker = handTracker
+        handTracker.onPinchTap = { [weak self] normPoint in
+            self?.performHandTap(atNormalized: normPoint)
+        }
+        handTracker.onOpenPalm = { [weak self] in
+            self?.onOpenPalm?()
+        }
     }
 
-    func applyEnvironment(_ mode: EnvironmentMode, dim: Double) {
-        cinemaGradient?.removeFromSuperlayer()
-        cinemaGradient = nil
-        switch mode {
-        case .passthrough:
-            dimOverlay.backgroundColor = UIColor.black.withAlphaComponent(dim)
-        case .blackout:
+    private func startARSession() {
+        guard ARWorldTrackingConfiguration.isSupported else { return }
+        sessionStarted = true
+
+        let config = ARWorldTrackingConfiguration()
+        config.worldAlignment = .gravity
+        config.planeDetection = [.horizontal, .vertical]
+        config.isLightEstimationEnabled = false
+        config.isAutoFocusEnabled = true
+
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+
+        if let bestFormat = ARWorldTrackingConfiguration.supportedVideoFormats.max(by: {
+            if $0.framesPerSecond != $1.framesPerSecond {
+                return $0.framesPerSecond < $1.framesPerSecond
+            }
+            return ($0.imageResolution.width * $0.imageResolution.height) < ($1.imageResolution.width * $1.imageResolution.height)
+        }) {
+            config.videoFormat = bestFormat
+        }
+
+        arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+    }
+
+    private func startDisplayLink() {
+        stopDisplayLink()
+        let link = CADisplayLink(target: self, selector: #selector(syncWindowTransform))
+        link.preferredFramesPerSecond = 60
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    func apply(state: AppState) {
+        self.isPinned = state.isPinned
+        self.handTrackingEnabled = state.handTrackingEnabled
+        if !handTrackingEnabled {
+            handTracker?.reset()
+        }
+
+        switch state.environmentMode {
+        case .ar:
+            cinemaGradient.isHidden = true
+            dimOverlay.backgroundColor = UIColor.black.withAlphaComponent(CGFloat(state.immersionDim))
+        case .black:
+            cinemaGradient.isHidden = true
             dimOverlay.backgroundColor = .black
         case .cinema:
-            dimOverlay.backgroundColor = .black
-            let grad = CAGradientLayer()
-            grad.type = .radial
-            grad.colors = [
-                UIColor.systemIndigo.withAlphaComponent(0.35).cgColor,
-                UIColor.black.cgColor
-            ]
-            grad.startPoint = CGPoint(x: 0.5, y: 0.5)
-            grad.endPoint = CGPoint(x: 1.0, y: 1.0)
-            grad.frame = dimOverlay.bounds
-            dimOverlay.layer.addSublayer(grad)
-            cinemaGradient = grad
+            dimOverlay.backgroundColor = .clear
+            cinemaGradient.isHidden = false
+            cinemaGradient.frame = dimOverlay.bounds
+        }
+
+        if state.navigationToken != lastNavigationToken {
+            lastNavigationToken = state.navigationToken
+            if let url = URL(string: state.activeTab.urlString) {
+                webView.load(URLRequest(url: url))
+            }
+        }
+
+        if state.recenterTrigger != lastRecenterTrigger {
+            lastRecenterTrigger = state.recenterTrigger
+            recenterAnchor()
+        }
+
+        if state.backTrigger != lastBackTrigger {
+            lastBackTrigger = state.backTrigger
+            if webView.canGoBack { webView.goBack() }
+        }
+
+        if state.forwardTrigger != lastForwardTrigger {
+            lastForwardTrigger = state.forwardTrigger
+            if webView.canGoForward { webView.goForward() }
+        }
+
+        if state.reloadTrigger != lastReloadTrigger {
+            lastReloadTrigger = state.reloadTrigger
+            webView.reload()
         }
     }
 
-    func recenterAnchor() {
+    private func recenterAnchor() {
         guard let frame = arView.session.currentFrame else { return }
-        if let old = worldAnchor {
+        if let old = windowAnchor {
             arView.session.remove(anchor: old)
+            windowAnchor = nil
         }
-        let cam = frame.camera.transform
-        let camPos = simd_float3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
-        let forward = simd_normalize(-simd_float3(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z))
 
-        let flatForwardRaw = simd_float3(forward.x, 0, forward.z)
-        let flatForward = simd_length(flatForwardRaw) > 0.05 ? simd_normalize(flatForwardRaw) : forward
-        let worldUp = simd_float3(0, 1, 0)
-        let right = simd_normalize(simd_cross(flatForward, worldUp))
-        let pos = camPos + forward * 1.15
+        let camTransform = frame.camera.transform
+        var translation = matrix_identity_float4x4
+        translation.columns.3.z = -1.25
+        let target = simd_mul(camTransform, translation)
 
-        let anchorTransform = simd_float4x4(
-            simd_float4(right.x, right.y, right.z, 0),
-            simd_float4(worldUp.x, worldUp.y, worldUp.z, 0),
-            simd_float4(-flatForward.x, -flatForward.y, -flatForward.z, 0),
-            simd_float4(pos.x, pos.y, pos.z, 1)
-        )
-        let anchor = ARAnchor(name: "SpatialWindow", transform: anchorTransform)
-        lastQuad = nil
-        worldAnchor = anchor
+        let anchor = ARAnchor(name: "SpatialWindow", transform: target)
         arView.session.add(anchor: anchor)
+        windowAnchor = anchor
+        lastCorners.removeAll()
+        hasPlacedInitialAnchor = true
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        if !hasPlacedInitialAnchor {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !self.hasPlacedInitialAnchor else { return }
+                self.recenterAnchor()
+            }
+        }
+
+        if handTrackingEnabled {
+            handTracker?.process(pixelBuffer: frame.capturedImage)
+        }
     }
 
     @objc private func syncWindowTransform() {
         guard bounds.width > 10, bounds.height > 10 else { return }
-        guard let frame = arView.session.currentFrame else { return }
-
-        if handTrackingEnabled {
-            handTracker.process(frame: frame, viewSize: bounds.size)
-        }
-
-        if worldAnchor == nil {
-            recenterAnchor()
-        }
-        guard isPinned, let anchor = worldAnchor else {
-            applyUnpinnedCenter()
+        guard let frame = arView.session.currentFrame else {
+            if !webContainer.isHidden { webContainer.isHidden = true }
             return
         }
 
-        let model = anchor.transform
-        let pos = simd_float3(model.columns.3.x, model.columns.3.y, model.columns.3.z)
-        let right = simd_float3(model.columns.0.x, model.columns.0.y, model.columns.0.z)
-        let up = simd_float3(model.columns.1.x, model.columns.1.y, model.columns.1.z)
+        if !isPinned {
+            let w = min(bounds.width * 0.90, 560)
+            let h = w * (baseHeight / baseWidth)
+            let sx = w / baseWidth
+            let sy = h / baseHeight
+            let tx = (bounds.width - w) * 0.5
+            let ty = (bounds.height - h) * 0.44
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            webContainer.isHidden = false
+            webContainer.layer.transform = CATransform3DConcat(
+                CATransform3DMakeScale(sx, sy, 1),
+                CATransform3DMakeTranslation(tx, ty, 0)
+            )
+            CATransaction.commit()
+            return
+        }
 
-        let cam = frame.camera.transform
-        let camPos = simd_float3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
-        let camForward = simd_normalize(-simd_float3(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z))
-        if simd_dot(camForward, pos - camPos) <= 0.12 {
+        guard let anchor = windowAnchor else {
             webContainer.isHidden = true
             return
         }
 
-        let hw = screenWidthMeters * 0.5
-        let hh = hw * Float(baseHeight / baseWidth)
-
-        let tl = arView.projectPoint(SCNVector3(pos - right * hw + up * hh))
-        let tr = arView.projectPoint(SCNVector3(pos + right * hw + up * hh))
-        let bl = arView.projectPoint(SCNVector3(pos - right * hw - up * hh))
-        let br = arView.projectPoint(SCNVector3(pos + right * hw - up * hh))
-
-        let quad: [CGPoint] = [
-            CGPoint(x: CGFloat(tl.x), y: CGFloat(tl.y)),
-            CGPoint(x: CGFloat(tr.x), y: CGFloat(tr.y)),
-            CGPoint(x: CGFloat(br.x), y: CGFloat(br.y)),
-            CGPoint(x: CGFloat(bl.x), y: CGFloat(bl.y))
+        let halfW = screenWidthMeters * 0.5
+        let halfH = halfW * Float(baseHeight / baseWidth)
+        let localCorners: [SIMD4<Float>] = [
+            SIMD4<Float>(-halfW,  halfH, 0, 1),
+            SIMD4<Float>( halfW,  halfH, 0, 1),
+            SIMD4<Float>( halfW, -halfH, 0, 1),
+            SIMD4<Float>(-halfW, -halfH, 0, 1)
         ]
 
-        if let prev = lastQuad, prev.count == 4 {
-            let maxDelta = (0..<4).map { hypot(quad[$0].x - prev[$0].x, quad[$0].y - prev[$0].y) }.max() ?? 999
-            if maxDelta < deadbandPoints {
+        let worldFromAnchor = anchor.transform
+        let viewFromWorld = simd_inverse(frame.camera.transform)
+        var screenCorners: [CGPoint] = []
+        screenCorners.reserveCapacity(4)
+
+        for lc in localCorners {
+            let worldPt = simd_mul(worldFromAnchor, lc)
+            let camPt = simd_mul(viewFromWorld, worldPt)
+            if camPt.z >= -0.05 {
+                webContainer.isHidden = true
+                return
+            }
+            let p = arView.projectPoint(SCNVector3(worldPt.x, worldPt.y, worldPt.z))
+            if !p.x.isFinite || !p.y.isFinite {
+                webContainer.isHidden = true
+                return
+            }
+            screenCorners.append(CGPoint(x: CGFloat(p.x), y: CGFloat(p.y)))
+        }
+
+        // Skip crazy projections so the web view can never swallow the screen
+        for c in screenCorners {
+            if abs(c.x) > bounds.width * 4 || abs(c.y) > bounds.height * 4 {
+                webContainer.isHidden = true
                 return
             }
         }
-        lastQuad = quad
 
-        guard let matrix = Self.computePerspectiveTransform(width: baseWidth, height: baseHeight, to: quad) else { return }
+        if lastCorners.count == 4 {
+            let maxDelta = zip(lastCorners, screenCorners)
+                .map { hypot($0.x - $1.x, $0.y - $1.y) }
+                .max() ?? 999
+            if maxDelta < deadbandPoints {
+                if webContainer.isHidden { webContainer.isHidden = false }
+                return
+            }
+        }
 
+        guard let transform = computePerspectiveTransform(
+            srcSize: CGSize(width: baseWidth, height: baseHeight),
+            dst: screenCorners
+        ), isValidTransform(transform) else {
+            webContainer.isHidden = true
+            return
+        }
+
+        lastCorners = screenCorners
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         webContainer.isHidden = false
-        webContainer.layer.anchorPoint = CGPoint(x: 0, y: 0)
-        webContainer.layer.position = .zero
-        webContainer.layer.transform = matrix
+        webContainer.layer.transform = transform
         CATransaction.commit()
     }
 
-    private func simulateTap(at screenPoint: CGPoint) {
-        let localPt = webView.convert(screenPoint, from: self)
-        guard webView.bounds.contains(localPt) else { return }
+    private func isValidTransform(_ t: CATransform3D) -> Bool {
+        let vals: [CGFloat] = [
+            t.m11, t.m12, t.m13, t.m14,
+            t.m21, t.m22, t.m23, t.m24,
+            t.m31, t.m32, t.m33, t.m34,
+            t.m41, t.m42, t.m43, t.m44
+        ]
+        return vals.allSatisfy { $0.isFinite }
+    }
+
+    private func computePerspectiveTransform(srcSize: CGSize, dst: [CGPoint]) -> CATransform3D? {
+        guard dst.count == 4 else { return nil }
+        let src: [CGPoint] = [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: srcSize.width, y: 0),
+            CGPoint(x: srcSize.width, y: srcSize.height),
+            CGPoint(x: 0, y: srcSize.height)
+        ]
+
+        var a = Array(repeating: Array(repeating: 0.0, count: 8), count: 8)
+        var b = Array(repeating: 0.0, count: 8)
+
+        for i in 0..<4 {
+            let x = Double(src[i].x)
+            let y = Double(src[i].y)
+            let u = Double(dst[i].x)
+            let v = Double(dst[i].y)
+
+            a[2 * i] = [x, y, 1, 0, 0, 0, -u * x, -u * y]
+            b[2 * i] = u
+
+            a[2 * i + 1] = [0, 0, 0, x, y, 1, -v * x, -v * y]
+            b[2 * i + 1] = v
+        }
+
+        guard let h = solve8x8(a, b) else { return nil }
+
+        var t = CATransform3DIdentity
+        t.m11 = CGFloat(h[0]); t.m21 = CGFloat(h[1]); t.m41 = CGFloat(h[2])
+        t.m12 = CGFloat(h[3]); t.m22 = CGFloat(h[4]); t.m42 = CGFloat(h[5])
+        t.m14 = CGFloat(h[6]); t.m24 = CGFloat(h[7]); t.m44 = 1.0
+        return t
+    }
+
+    private func solve8x8(_ matrix: [[Double]], _ rhs: [Double]) -> [Double]? {
+        var a = matrix
+        var b = rhs
+        let n = 8
+
+        for i in 0..<n {
+            var pivot = i
+            for r in (i + 1)..<n {
+                if abs(a[r][i]) > abs(a[pivot][i]) {
+                    pivot = r
+                }
+            }
+            if abs(a[pivot][i]) < 1e-10 { return nil }
+            a.swapAt(i, pivot)
+            b.swapAt(i, pivot)
+
+            let div = a[i][i]
+            for c in i..<n { a[i][c] /= div }
+            b[i] /= div
+
+            for r in 0..<n where r != i {
+                let factor = a[r][i]
+                for c in i..<n { a[r][c] -= factor * a[i][c] }
+                b[r] -= factor * b[i]
+            }
+        }
+        return b
+    }
+
+    private func performHandTap(atNormalized norm: CGPoint) {
+        let screenPoint = CGPoint(x: norm.x * bounds.width, y: norm.y * bounds.height)
+        let localPoint = webView.convert(screenPoint, from: self)
+        guard webView.bounds.contains(localPoint) else { return }
+
         let js = """
         (function() {
-            var el = document.elementFromPoint(\(localPt.x), \(localPt.y));
-            if (el) { el.focus && el.focus(); el.click(); }
+            var el = document.elementFromPoint(\(localPoint.x), \(localPoint.y));
+            if (el) { el.click(); el.focus(); }
         })();
         """
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    private static func computePerspectiveTransform(width w: CGFloat, height h: CGFloat, to q: [CGPoint]) -> CATransform3D? {
-        let sx: [Double] = [0, Double(w), Double(w), 0]
-        let sy: [Double] = [0, 0, Double(h), Double(h)]
-        let dx = q.map { Double($0.x) }
-        let dy = q.map { Double($0.y) }
-
-        var A = [[Double]](repeating: [Double](repeating: 0, count: 9), count: 8)
-        for i in 0..<4 {
-            A[2*i]   = [sx[i], sy[i], 1, 0, 0, 0, -dx[i]*sx[i], -dx[i]*sy[i], dx[i]]
-            A[2*i+1] = [0, 0, 0, sx[i], sy[i], 1, -dy[i]*sx[i], -dy[i]*sy[i], dy[i]]
-        }
-
-        for i in 0..<8 {
-            var pivot = i
-            for r in (i+1)..<8 where abs(A[r][i]) > abs(A[pivot][i]) { pivot = r }
-            guard abs(A[pivot][i]) > 1e-10 else { return nil }
-            A.swapAt(i, pivot)
-            let div = A[i][i]
-            for c in i..<9 { A[i][c] /= div }
-            for r in 0..<8 where r != i {
-                let factor = A[r][i]
-                for c in i..<9 { A[r][c] -= factor * A[i][c] }
-            }
-        }
-
-        let h11 = A[0][8], h12 = A[1][8], h13 = A[2][8]
-        let h21 = A[3][8], h22 = A[4][8], h23 = A[5][8]
-        let h31 = A[6][8], h32 = A[7][8]
-
-        var t = CATransform3DIdentity
-        t.m11 = CGFloat(h11); t.m12 = CGFloat(h21); t.m13 = 0; t.m14 = CGFloat(h31)
-        t.m21 = CGFloat(h12); t.m22 = CGFloat(h22); t.m23 = 0; t.m24 = CGFloat(h32)
-        t.m31 = 0;            t.m32 = 0;            t.m33 = 1; t.m34 = 0
-        t.m41 = CGFloat(h13); t.m42 = CGFloat(h23); t.m43 = 0; t.m44 = 1
-        return t
-    }
-
+    // MARK: - WKNavigationDelegate
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if let scheme = navigationAction.request.url?.scheme?.lowercased(),
-           scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
+        guard let url = navigationAction.request.url else {
             decisionHandler(.cancel)
             return
         }
-        decisionHandler(.allow)
+        let scheme = url.scheme?.lowercased() ?? ""
+        if ["http", "https", "about", "blob", "data"].contains(scheme) {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.cancel)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        onNavigationState?(true, webView.canGoBack, webView.canGoForward, webView.url?.absoluteString)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let url = webView.url?.absoluteString {
-            onURLChanged?(url)
+        onNavigationState?(false, webView.canGoBack, webView.canGoForward, webView.url?.absoluteString)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        onNavigationState?(false, webView.canGoBack, webView.canGoForward, webView.url?.absoluteString)
+    }
+
+    // MARK: - WKUIDelegate
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
         }
+        return nil
     }
 }
 
 struct SpatialARView: UIViewRepresentable {
-    var urlString: String
-    var navigationToken: Int
-    var reloadTrigger: Int
-    var backTrigger: Int
-    var recenterTrigger: Int
-    var isPinned: Bool
-    var handTrackingEnabled: Bool
-    var environmentMode: EnvironmentMode
-    var immersionDim: Double
-    var handTracker: HandTracker
-    var onURLChanged: (String) -> Void
-    var onOpenPalm: () -> Void
+    @ObservedObject var appState: AppState
+    @ObservedObject var handTracker: HandTracker
 
     func makeUIView(context: Context) -> SpatialAREngineView {
-        let view = SpatialAREngineView(frame: .zero)
-        view.onURLChanged = onURLChanged
-        view.onOpenPalm = onOpenPalm
-        view.lastNavToken = navigationToken
-        if let url = URL(string: urlString) {
-            view.webView.load(URLRequest(url: url))
+        let view = SpatialAREngineView(frame: UIScreen.main.bounds)
+        view.attach(handTracker: handTracker)
+        view.onNavigationState = { isLoading, canBack, canForward, urlStr in
+            DispatchQueue.main.async {
+                appState.isLoading = isLoading
+                appState.canGoBack = canBack
+                appState.canGoForward = canForward
+                if let urlStr = urlStr, !urlStr.isEmpty {
+                    appState.urlInput = urlStr
+                }
+            }
         }
+        view.onOpenPalm = {
+            DispatchQueue.main.async {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                    appState.showLauncher.toggle()
+                }
+            }
+        }
+        view.apply(state: appState)
         return view
     }
 
     func updateUIView(_ uiView: SpatialAREngineView, context: Context) {
-        uiView.isPinned = isPinned
-        uiView.handTrackingEnabled = handTrackingEnabled
-        uiView.onOpenPalm = onOpenPalm
-        uiView.applyEnvironment(environmentMode, dim: immersionDim)
-
-        if handTrackingEnabled {
-            handTracker.cursorPoint = uiView.handTracker.cursorPoint
-            handTracker.isPinching = uiView.handTracker.isPinching
-            handTracker.isHandVisible = uiView.handTracker.isHandVisible
-        } else {
-            handTracker.isHandVisible = false
-        }
-
-        if uiView.lastRecenter != recenterTrigger {
-            uiView.lastRecenter = recenterTrigger
-            uiView.recenterAnchor()
-        }
-        if uiView.lastNavToken != navigationToken, let url = URL(string: urlString) {
-            uiView.lastNavToken = navigationToken
-            uiView.webView.load(URLRequest(url: url))
-        }
-        if uiView.lastReload != reloadTrigger {
-            uiView.lastReload = reloadTrigger
-            uiView.webView.reload()
-        }
-        if uiView.lastBack != backTrigger {
-            uiView.lastBack = backTrigger
-            if uiView.webView.canGoBack { uiView.webView.goBack() }
-        }
+        uiView.apply(state: appState)
     }
 }

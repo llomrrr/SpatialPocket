@@ -1,295 +1,324 @@
-﻿import SwiftUI
+import SwiftUI
+import MediaPlayer
 
-struct QuickSite: Identifiable {
-    let id = UUID()
-    let name: String
-    let icon: String
-    let color: Color
-    let url: String
+struct SystemVolumeSlider: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: .zero)
+        view.showsVolumeSlider = true
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }
 
 struct ContentView: View {
-    @EnvironmentObject var state: AppState
-    @StateObject private var handTrackerUI = HandTracker()
-    @State private var reloadTrigger: Int = 0
-    @State private var backTrigger: Int = 0
-    @State private var showLauncher: Bool = false
-    @State private var showAddressBar: Bool = false
-    @FocusState private var urlFocused: Bool
-
-    private let quickSites: [QuickSite] = [
-        QuickSite(name: "YouTube", icon: "play.rectangle.fill", color: .red, url: "https://www.youtube.com"),
-        QuickSite(name: "DuckDuckGo", icon: "magnifyingglass", color: .orange, url: "https://duckduckgo.com"),
-        QuickSite(name: "Google", icon: "globe", color: .blue, url: "https://www.google.com"),
-        QuickSite(name: "Twitch", icon: "gamecontroller.fill", color: .purple, url: "https://www.twitch.tv"),
-        QuickSite(name: "CrazyGames", icon: "arcade.stick.console.fill", color: .indigo, url: "https://www.crazygames.com"),
-        QuickSite(name: "Wikipedia", icon: "book.closed.fill", color: .gray, url: "https://en.wikipedia.org"),
-        QuickSite(name: "X", icon: "bubble.left.fill", color: .black, url: "https://x.com"),
-        QuickSite(name: "Reddit", icon: "sparkles", color: .orange, url: "https://www.reddit.com")
-    ]
-
-    private var activeURL: String {
-        if let idx = state.activeTabIndex { return state.tabs[idx].urlString }
-        return "https://duckduckgo.com"
-    }
+    @StateObject private var appState = AppState()
+    @StateObject private var handTracker = HandTracker()
 
     var body: some View {
         GeometryReader { geo in
-            let isLandscape = geo.size.width > geo.size.height
-
             ZStack {
-                SpatialARView(
-                    urlString: activeURL,
-                    navigationToken: state.navigationToken,
-                    reloadTrigger: reloadTrigger,
-                    backTrigger: backTrigger,
-                    recenterTrigger: state.recenterTrigger,
-                    isPinned: state.isPinned,
-                    handTrackingEnabled: state.handTrackingEnabled,
-                    environmentMode: state.environmentMode,
-                    immersionDim: state.immersionDim,
-                    handTracker: handTrackerUI,
-                    onURLChanged: { newURL in
-                        if !urlFocused { state.syncCurrentURL(newURL) }
-                    },
-                    onOpenPalm: {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                            showLauncher.toggle()
+                Color.black.ignoresSafeArea()
+
+                SpatialARView(appState: appState, handTracker: handTracker)
+                    .ignoresSafeArea()
+                    .clipped()
+                    .zIndex(0)
+
+                // HUD Layer
+                ZStack {
+                    if appState.handTrackingEnabled, let norm = handTracker.cursorNormalized, handTracker.handDetected {
+                        Circle()
+                            .fill(handTracker.isPinching ? Color.cyan : Color.cyan.opacity(0.65))
+                            .frame(width: handTracker.isPinching ? 18 : 24, height: handTracker.isPinching ? 18 : 24)
+                            .overlay(
+                                Circle()
+                                    .stroke(Color.white, lineWidth: 2)
+                            )
+                            .shadow(color: .cyan.opacity(0.8), radius: 8)
+                            .position(x: norm.x * geo.size.width, y: norm.y * geo.size.height)
+                            .allowsHitTesting(false)
+                    }
+
+                    VStack(spacing: 10) {
+                        if appState.showAddressBar {
+                            addressBarPill
                         }
+                        if appState.showTabStrip {
+                            tabStripPill
+                        }
+                        Spacer()
+                        if appState.showLauncher {
+                            appLauncherGrid
+                                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        }
+                        if appState.showQuickSettings {
+                            quickSettingsGlassCard
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        minimalFloatingDock
                     }
-                )
-                .ignoresSafeArea()
-                .zIndex(1)
-
-                if state.handTrackingEnabled, handTrackerUI.isHandVisible, let pt = handTrackerUI.cursorPoint {
-                    Circle()
-                        .fill(handTrackerUI.isPinching ? Color.cyan : Color.white.opacity(0.92))
-                        .frame(width: handTrackerUI.isPinching ? 22 : 14, height: handTrackerUI.isPinching ? 22 : 14)
-                        .overlay(Circle().stroke(Color.cyan, lineWidth: 2))
-                        .shadow(color: .cyan.opacity(0.85), radius: 12)
-                        .position(pt)
-                        .allowsHitTesting(false)
-                        .zIndex(90)
+                    .padding(.horizontal, 14)
+                    .padding(.top, max(geo.safeAreaInsets.top, 12))
+                    .padding(.bottom, max(geo.safeAreaInsets.bottom, 12))
                 }
-
-                VStack(spacing: 12) {
-                    if showAddressBar {
-                        addressBarPill
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                    if state.showTabStrip {
-                        tabStripPill
-                            .transition(.opacity)
-                    }
-                    Spacer()
-                    if showLauncher {
-                        appLauncherGrid
-                            .transition(.scale(scale: 0.92).combined(with: .opacity))
-                    }
-                    if state.showQuickSettings {
-                        quickSettingsGlassCard
-                            .transition(.scale(scale: 0.95).combined(with: .opacity))
-                    }
-                    minimalFloatingDock
-                }
-                .padding(.top, isLandscape ? 14 : 50)
-                .padding(.bottom, isLandscape ? 14 : 26)
-                .padding(.horizontal, 18)
                 .zIndex(100)
             }
         }
-        .background(Color.black)
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
     }
 
-    private var appLauncherGrid: some View {
-        let columns = Array(repeating: GridItem(.fixed(64), spacing: 14), count: 4)
-        return VStack(spacing: 12) {
-            LazyVGrid(columns: columns, spacing: 14) {
-                ForEach(quickSites) { site in
-                    Button {
-                        state.addTab(title: site.name, url: site.url)
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            showLauncher = false
-                        }
-                    } label: {
-                        VStack(spacing: 5) {
-                            ZStack {
-                                Circle()
-                                    .fill(site.color.gradient)
-                                    .frame(width: 48, height: 48)
-                                    .shadow(color: site.color.opacity(0.4), radius: 8, y: 4)
-                                Image(systemName: site.icon)
-                                    .font(.system(size: 19, weight: .semibold))
-                                    .foregroundColor(.white)
-                            }
-                            Text(site.name)
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundColor(.white.opacity(0.92))
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 16)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .stroke(.white.opacity(0.28), lineWidth: 0.9)
-        )
-        .rotation3DEffect(.degrees(8), axis: (x: 1, y: 0, z: 0), perspective: 0.45)
-        .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
-    }
-
     private var addressBarPill: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.caption)
-                .foregroundColor(.white.opacity(0.75))
+                .foregroundColor(.white.opacity(0.7))
 
-            TextField("Search DuckDuckGo or URL...", text: $state.urlBarText)
-                .font(.callout)
-                .foregroundColor(.white)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
+            TextField("Search or enter URL...", text: $appState.urlInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
                 .keyboardType(.URL)
                 .submitLabel(.go)
-                .focused($urlFocused)
+                .foregroundColor(.white)
                 .onSubmit {
-                    state.navigateActiveTab(to: state.urlBarText)
-                    withAnimation { showAddressBar = false }
+                    appState.navigate(to: appState.urlInput)
                 }
 
-            Button { reloadTrigger += 1 } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.white.opacity(0.85))
+            Button {
+                appState.navigate(to: appState.urlInput)
+            } label: {
+                Image(systemName: "arrow.right.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundColor(.cyan)
             }
 
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) { showAddressBar = false }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    appState.showAddressBar = false
+                }
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.callout)
-                    .foregroundColor(.white.opacity(0.55))
+                    .foregroundColor(.white.opacity(0.6))
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .frame(maxWidth: 460)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.8))
+        .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 1))
     }
 
     private var tabStripPill: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(state.tabs) { tab in
+                ForEach(appState.tabs) { tab in
                     HStack(spacing: 6) {
-                        Button { state.switchToTab(tab) } label: {
-                            Text(tab.title).font(.caption.weight(.semibold))
+                        Button {
+                            appState.selectTab(tab)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: tab.icon)
+                                    .font(.caption)
+                                Text(tab.title)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(tab.id == appState.activeTabID ? .black : .white)
                         }
-                        if state.tabs.count > 1 {
-                            Button { state.closeTab(tab.id) } label: {
-                                Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).opacity(0.7)
+                        if appState.tabs.count > 1 {
+                            Button {
+                                appState.closeTab(tab)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(tab.id == appState.activeTabID ? .black.opacity(0.7) : .white.opacity(0.7))
                             }
                         }
                     }
-                    .foregroundColor(.white)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(state.activeTabID == tab.id ? Color.white.opacity(0.28) : Color.black.opacity(0.35), in: Capsule())
+                    .padding(.vertical, 7)
+                    .background(tab.id == appState.activeTabID ? Color.white : Color.white.opacity(0.16), in: Capsule())
+                }
+
+                Button {
+                    appState.addTab()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.white)
+                        .padding(8)
+                        .background(Color.white.opacity(0.2), in: Circle())
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: Capsule())
+            .padding(8)
         }
-        .frame(maxWidth: 460)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.white.opacity(0.25), lineWidth: 1))
     }
 
-    private var quickSettingsGlassCard: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                ForEach(EnvironmentMode.allCases) { mode in
-                    Button { state.environmentMode = mode } label: {
-                        Label(mode.rawValue, systemImage: mode.icon)
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(state.environmentMode == mode ? Color.white.opacity(0.32) : Color.white.opacity(0.08))
-                            .clipShape(Capsule())
+    private var appLauncherGrid: some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 4)
+        return LazyVGrid(columns: columns, spacing: 16) {
+            ForEach(appState.presetSites) { site in
+                Button {
+                    appState.openPreset(site)
+                } label: {
+                    VStack(spacing: 6) {
+                        ZStack {
+                            Circle()
+                                .fill(site.color.opacity(0.22))
+                                .frame(width: 54, height: 54)
+                                .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
+                            Image(systemName: site.icon)
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundColor(site.color)
+                        }
+                        Text(site.name)
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.white.opacity(0.92))
+                            .lineLimit(1)
                     }
                 }
             }
-            if state.environmentMode == .passthrough {
-                HStack(spacing: 10) {
-                    Image(systemName: "circle.lefthalf.filled").font(.caption)
-                    Slider(value: $state.immersionDim, in: 0...0.95)
+        }
+        .padding(18)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(Color.white.opacity(0.3), lineWidth: 1))
+        .rotation3DEffect(.degrees(6), axis: (x: 1, y: 0, z: 0))
+    }
+
+    private var quickSettingsGlassCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                ForEach(EnvironmentMode.allCases) { mode in
+                    Button {
+                        appState.environmentMode = mode
+                    } label: {
+                        Text(mode.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(appState.environmentMode == mode ? .black : .white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(appState.environmentMode == mode ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                    }
                 }
             }
-            HStack(spacing: 10) {
-                Image(systemName: "sun.max.fill").font(.caption)
-                Slider(value: Binding(get: { state.brightness }, set: { state.updateBrightness($0) }), in: 0.05...1.0)
+
+            if appState.environmentMode == .ar {
+                HStack {
+                    Image(systemName: "circle.lefthalf.filled")
+                        .foregroundColor(.white.opacity(0.8))
+                    Slider(value: $appState.immersionDim, in: 0...0.85)
+                        .tint(.cyan)
+                }
             }
-            HStack(spacing: 10) {
-                Image(systemName: "speaker.wave.2.fill").font(.caption)
-                SystemVolumeSlider().frame(height: 22)
+
+            HStack {
+                Image(systemName: "sun.max.fill")
+                    .foregroundColor(.yellow)
+                Slider(value: Binding(
+                    get: { appState.brightness },
+                    set: { appState.setBrightness($0) }
+                ), in: 0.05...1.0)
+                    .tint(.yellow)
             }
+
+            HStack {
+                Image(systemName: "speaker.wave.2.fill")
+                    .foregroundColor(.white.opacity(0.85))
+                SystemVolumeSlider()
+                    .frame(height: 28)
+            }
+
+            HStack {
+                Button {
+                    appState.backTrigger &+= 1
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .disabled(!appState.canGoBack)
+
+                Button {
+                    appState.reloadTrigger &+= 1
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+
+                Button {
+                    appState.forwardTrigger &+= 1
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .disabled(!appState.canGoForward)
+            }
+            .foregroundColor(.white)
+            .background(Color.white.opacity(0.12), in: Capsule())
         }
-        .foregroundColor(.white)
-        .padding(14)
-        .frame(maxWidth: 380)
+        .padding(16)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(.white.opacity(0.24), lineWidth: 0.8))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.white.opacity(0.28), lineWidth: 1))
     }
 
     private var minimalFloatingDock: some View {
-        HStack(spacing: 18) {
-            pillIcon("chevron.left") { backTrigger += 1 }
-            pillIcon("magnifyingglass", active: showAddressBar) {
-                withAnimation(.easeInOut(duration: 0.2)) { showAddressBar.toggle() }
-            }
-            pillIcon("square.grid.2x2.fill", active: showLauncher) {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                    showLauncher.toggle()
-                    state.showQuickSettings = false
+        HStack(spacing: 10) {
+            dockButton(icon: "square.grid.2x2.fill", active: appState.showLauncher) {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                    appState.showLauncher.toggle()
+                    appState.showQuickSettings = false
                 }
             }
-            pillIcon("square.on.square", active: state.showTabStrip) {
-                withAnimation(.easeInOut(duration: 0.2)) { state.showTabStrip.toggle() }
+
+            dockButton(icon: "magnifyingglass", active: appState.showAddressBar) {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    appState.showAddressBar.toggle()
+                }
             }
-            pillIcon("scope") { state.recenterTrigger += 1 }
-            pillIcon(state.handTrackingEnabled ? "hand.raised.fill" : "hand.raised", active: state.handTrackingEnabled) {
-                state.handTrackingEnabled.toggle()
+
+            dockButton(icon: "square.on.square", active: appState.showTabStrip) {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    appState.showTabStrip.toggle()
+                }
             }
-            pillIcon(state.isPinned ? "pin.fill" : "pin.slash", active: state.isPinned) {
-                state.isPinned.toggle()
+
+            dockButton(icon: "scope", active: false) {
+                appState.recenter()
             }
-            pillIcon("slider.horizontal.3", active: state.showQuickSettings) {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                    state.showQuickSettings.toggle()
-                    showLauncher = false
+
+            dockButton(icon: appState.isPinned ? "pin.fill" : "pin.slash", active: appState.isPinned) {
+                appState.isPinned.toggle()
+            }
+
+            dockButton(icon: "hand.raised.fill", active: appState.handTrackingEnabled) {
+                appState.handTrackingEnabled.toggle()
+            }
+
+            dockButton(icon: "slider.horizontal.3", active: appState.showQuickSettings) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                    appState.showQuickSettings.toggle()
+                    appState.showLauncher = false
                 }
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(.white.opacity(0.26), lineWidth: 0.8))
-        .rotation3DEffect(.degrees(6), axis: (x: 1, y: 0, z: 0), perspective: 0.5)
-        .shadow(color: .black.opacity(0.4), radius: 18, y: 8)
+        .overlay(Capsule().stroke(Color.white.opacity(0.32), lineWidth: 1))
+        .rotation3DEffect(.degrees(5), axis: (x: 1, y: 0, z: 0))
     }
 
-    private func pillIcon(_ name: String, active: Bool = false, action: @escaping () -> Void) -> some View {
+    private func dockButton(icon: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: name)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundColor(active ? .cyan : .white.opacity(0.9))
-                .frame(width: 28, height: 28)
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(active ? .black : .white)
+                .frame(width: 36, height: 36)
+                .background(active ? Color.white : Color.white.opacity(0.12), in: Circle())
         }
     }
 }
