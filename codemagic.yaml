@@ -1,0 +1,29 @@
+workflows:
+  ios-unsigned:
+    name: SpatialPocket Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Build unsigned Release app
+        script: |
+          xcodebuild \
+            -project SpatialPocket.xcodeproj \
+            -scheme SpatialPocket \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+      - name: Package IPA
+        script: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/SpatialPocket.app Payload/
+          zip -r SpatialPocket.ipa Payload
+    artifacts:
+      - SpatialPocket.ipa
