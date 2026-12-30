@@ -75,12 +75,24 @@ struct ContentView: View {
                             appState.isVRMode = false
                         }
                     } label: {
-                        Label("Exit VR", systemImage: "xmark.circle.fill")
+                        Label("Exit", systemImage: "xmark.circle.fill")
                             .font(.caption.weight(.bold))
                             .foregroundColor(.black)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(Color.white, in: Capsule())
+                    }
+                    .hoverEffect(.highlight)
+
+                    Button {
+                        appState.vrPassthroughAR.toggle()
+                    } label: {
+                        Text(appState.vrPassthroughAR ? "AR" : "Black")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(appState.vrPassthroughAR ? .black : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(appState.vrPassthroughAR ? Color.cyan : Color.white.opacity(0.18), in: Capsule())
                     }
                     .hoverEffect(.highlight)
 

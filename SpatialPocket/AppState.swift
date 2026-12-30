@@ -43,6 +43,7 @@ final class AppState: ObservableObject {
     @Published var immersionDim: Double = 0.0
     @Published var isPinned: Bool = true
     @Published var isVRMode: Bool = false
+    @Published var vrPassthroughAR: Bool = true
     @Published var vrIPD: Double = 0.0
     @Published var vrZoom: Double = 1.0
     @Published var vrRecenterTrigger: Int = 0

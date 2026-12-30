@@ -351,9 +351,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
     private var currentMode: EnvironmentMode = .ar
     private var arRunning = false
 
-    private let motionManager = CMMotionManager()
-    private var gyroBaseAttitude: CMAttitude?
-    private var gyroRunning = false
+    private let headTracker = HeadRotationTracker()
 
     private var lastRecenterTrigger: Int = 0
     private var lastBackTrigger: Int = 0
@@ -411,7 +409,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
     deinit {
         stopDisplayLink()
         stopAR()
-        stopGyro()
+        headTracker.stop()
         for node in nodes.values { node.cleanup() }
     }
 
@@ -428,12 +426,12 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
 
     private func updateTrackingEngineForCurrentMode() {
         if currentMode == .ar {
-            stopGyro()
+            headTracker.stop()
             if !arRunning { startAR() }
         } else {
             // Physically shut off camera & LiDAR in Black / Cinema mode!
             if arRunning { stopAR() }
-            if !gyroRunning { startGyro() }
+            if !headTracker.isRunning { headTracker.start() }
         }
     }
 
@@ -478,7 +476,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
         motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical)
     }
 
-    private func stopGyro() {
+    private func headTracker.stop() {
         gyroRunning = false
         motionManager.stopDeviceMotionUpdates()
         gyroBaseAttitude = nil
@@ -738,7 +736,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
                 }
             }
         } else {
-            gyroBaseAttitude = motionManager.deviceMotion?.attitude.copy() as? CMAttitude
+            headTracker.reset()
             let slotOffsets: [(Float, Float)] = [(0.0, 0.0), (0.95, 0.0), (-0.95, 0.0), (0.0, 0.48)]
             for (idx, id) in orderedIDs.enumerated() {
                 if let node = nodes[id] {
@@ -859,19 +857,9 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
     }
 
     private func syncGyroWindows() {
-        var relYaw: Float = 0
-        var relPitch: Float = 0
-
-        if let motion = motionManager.deviceMotion {
-            if gyroBaseAttitude == nil {
-                gyroBaseAttitude = motion.attitude.copy() as? CMAttitude
-            }
-            if let base = gyroBaseAttitude, let current = motion.attitude.copy() as? CMAttitude {
-                current.multiply(byInverseOf: base)
-                relYaw = Float(current.yaw)
-                relPitch = Float(current.pitch)
-            }
-        }
+        let (rawYaw, rawPitch) = headTracker.relativeAngles()
+        let relYaw: Float = -rawYaw
+        let relPitch: Float = rawPitch
 
         let focal = Float(min(bounds.width, bounds.height)) * 1.15
         for node in nodes.values {
