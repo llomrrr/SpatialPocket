@@ -21,21 +21,16 @@ struct ContentView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                if appState.isVRMode {
-                    VRBoxView(appState: appState)
-                        .ignoresSafeArea()
-                        .clipped()
-                        .zIndex(0)
+                SpatialARView(appState: appState)
+                    .ignoresSafeArea()
+                    .clipped()
+                    .zIndex(0)
 
+                if appState.isVRMode {
                     vrOverlayControls
                         .padding(.bottom, max(geo.safeAreaInsets.bottom, 10))
                         .zIndex(100)
                 } else {
-                    SpatialARView(appState: appState)
-                        .ignoresSafeArea()
-                        .clipped()
-                        .zIndex(0)
-
                     VStack(spacing: 10) {
                         if appState.showAddressBar {
                             addressBarPill
@@ -69,7 +64,7 @@ struct ContentView: View {
         VStack {
             Spacer()
             if showVRControls {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Button {
                         withAnimation(.easeOut(duration: 0.2)) {
                             appState.isVRMode = false
@@ -79,71 +74,57 @@ struct ContentView: View {
                             .font(.caption.weight(.bold))
                             .foregroundColor(.black)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
+                            .padding(.vertical, 6)
                             .background(Color.white, in: Capsule())
                     }
                     .hoverEffect(.highlight)
 
                     Button {
-                        appState.vrPassthroughAR.toggle()
+                        appState.environmentMode = (appState.environmentMode == .ar) ? .black : .ar
                     } label: {
-                        Text(appState.vrPassthroughAR ? "AR" : "Black")
+                        Text(appState.environmentMode == .ar ? "AR" : "Black")
                             .font(.caption.weight(.bold))
-                            .foregroundColor(appState.vrPassthroughAR ? .black : .white)
+                            .foregroundColor(appState.environmentMode == .ar ? .black : .white)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(appState.vrPassthroughAR ? Color.cyan : Color.white.opacity(0.18), in: Capsule())
+                            .padding(.vertical, 6)
+                            .background(appState.environmentMode == .ar ? Color.cyan : Color.white.opacity(0.18), in: Capsule())
                     }
                     .hoverEffect(.highlight)
 
-                    HStack(spacing: 4) {
-                        Text("IPD")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundColor(.white.opacity(0.8))
-                        Slider(value: $appState.vrIPD, in: -36...36)
-                            .frame(width: 72)
-                            .tint(.cyan)
+                    HStack(spacing: 3) {
+                        Text("IPD").font(.caption2.weight(.semibold)).foregroundColor(.white.opacity(0.8))
+                        Slider(value: $appState.vrIPD, in: -40...40).frame(width: 62).tint(.cyan)
                     }
 
-                    HStack(spacing: 4) {
-                        Text("Size")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundColor(.white.opacity(0.8))
-                        Slider(value: $appState.vrZoom, in: 0.65...1.45)
-                            .frame(width: 72)
-                            .tint(.white)
+                    HStack(spacing: 3) {
+                        Text("Curve").font(.caption2.weight(.semibold)).foregroundColor(.white.opacity(0.8))
+                        Slider(value: $appState.vrLensCurve, in: 0...1).frame(width: 58).tint(.white)
                     }
 
-                    Button {
-                        appState.vrRecenterTrigger &+= 1
-                    } label: {
+                    Button { appState.recenter() } label: {
                         Image(systemName: "scope")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.white)
-                            .frame(width: 30, height: 30)
+                            .frame(width: 28, height: 28)
                             .background(Color.white.opacity(0.18), in: Circle())
                     }
                     .hoverEffect(.highlight)
 
-                    Button {
-                        showVRControls = false
-                    } label: {
+                    Button { showVRControls = false } label: {
                         Image(systemName: "eye.slash")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.white.opacity(0.85))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 28, height: 28)
                             .background(Color.white.opacity(0.14), in: Circle())
                     }
                     .hoverEffect(.highlight)
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 1))
             } else {
-                Button {
-                    showVRControls = true
-                } label: {
+                Button { showVRControls = true } label: {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(.white.opacity(0.65))
@@ -157,8 +138,7 @@ struct ContentView: View {
 
     private var addressBarPill: some View {
         HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundColor(.white.opacity(0.7))
+            Image(systemName: "magnifyingglass").foregroundColor(.white.opacity(0.7))
 
             TextField("Search or enter URL...", text: $appState.urlInput)
                 .textInputAutocapitalization(.never)
@@ -166,13 +146,9 @@ struct ContentView: View {
                 .keyboardType(.URL)
                 .submitLabel(.go)
                 .foregroundColor(.white)
-                .onSubmit {
-                    appState.navigateActive(to: appState.urlInput)
-                }
+                .onSubmit { appState.navigateActive(to: appState.urlInput) }
 
-            Button {
-                appState.navigateActive(to: appState.urlInput)
-            } label: {
+            Button { appState.navigateActive(to: appState.urlInput) } label: {
                 Image(systemName: "arrow.right.circle.fill")
                     .font(.system(size: 20))
                     .foregroundColor(.cyan)
@@ -180,12 +156,9 @@ struct ContentView: View {
             .hoverEffect(.highlight)
 
             Button {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    appState.showAddressBar = false
-                }
+                withAnimation(.easeOut(duration: 0.2)) { appState.showAddressBar = false }
             } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundColor(.white.opacity(0.6))
+                Image(systemName: "xmark.circle.fill").foregroundColor(.white.opacity(0.6))
             }
             .hoverEffect(.highlight)
         }
@@ -197,12 +170,8 @@ struct ContentView: View {
 
     private var quickOpenMenu: some View {
         HStack(spacing: 18) {
-            quickMenuTile(title: "YouTube", icon: "play.rectangle.fill", color: .red) {
-                appState.openYouTube()
-            }
-            quickMenuTile(title: "Netflix", icon: "film.fill", color: .red) {
-                appState.openNetflix()
-            }
+            quickMenuTile(title: "YouTube", icon: "play.rectangle.fill", color: .red) { appState.openYouTube() }
+            quickMenuTile(title: "Netflix", icon: "film.fill", color: .red) { appState.openNetflix() }
         }
         .padding(16)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
@@ -221,9 +190,7 @@ struct ContentView: View {
                         .font(.system(size: 24, weight: .semibold))
                         .foregroundColor(color)
                 }
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.white)
+                Text(title).font(.caption.weight(.semibold)).foregroundColor(.white)
             }
             .frame(width: 96)
             .padding(.vertical, 6)
@@ -235,9 +202,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 ForEach(EnvironmentMode.allCases) { mode in
-                    Button {
-                        appState.environmentMode = mode
-                    } label: {
+                    Button { appState.environmentMode = mode } label: {
                         Text(mode.rawValue)
                             .font(.caption.weight(.semibold))
                             .foregroundColor(appState.environmentMode == mode ? .black : .white)
@@ -251,11 +216,16 @@ struct ContentView: View {
 
             if appState.environmentMode == .ar {
                 HStack {
-                    Image(systemName: "circle.lefthalf.filled")
-                        .foregroundColor(.white.opacity(0.8))
-                    Slider(value: $appState.immersionDim, in: 0...0.85)
-                        .tint(.cyan)
+                    Image(systemName: "circle.lefthalf.filled").foregroundColor(.white.opacity(0.8))
+                    Slider(value: $appState.immersionDim, in: 0...0.85).tint(.cyan)
                 }
+
+                Toggle(isOn: $appState.occlusionEnabled) {
+                    Label("Hand Occlusion (إيدك فوق الشاشة)", systemImage: "hand.raised.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                }
+                .tint(.cyan)
             } else {
                 Text("الكاميرا مطفية فعلياً لتوفير البطارية وتخفيف الحرارة (CoreMotion)")
                     .font(.caption2)
@@ -263,48 +233,29 @@ struct ContentView: View {
             }
 
             HStack {
-                Image(systemName: "sun.max.fill")
-                    .foregroundColor(.yellow)
-                Slider(value: Binding(
-                    get: { appState.brightness },
-                    set: { appState.setBrightness($0) }
-                ), in: 0.05...1.0)
-                    .tint(.yellow)
+                Image(systemName: "sun.max.fill").foregroundColor(.yellow)
+                Slider(value: Binding(get: { appState.brightness }, set: { appState.setBrightness($0) }), in: 0.05...1.0).tint(.yellow)
             }
 
             HStack {
-                Image(systemName: "speaker.wave.2.fill")
-                    .foregroundColor(.white.opacity(0.85))
-                SystemVolumeSlider()
-                    .frame(height: 28)
+                Image(systemName: "speaker.wave.2.fill").foregroundColor(.white.opacity(0.85))
+                SystemVolumeSlider().frame(height: 28)
             }
 
             HStack {
-                Button {
-                    appState.backTrigger &+= 1
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                Button { appState.backTrigger &+= 1 } label: {
+                    Image(systemName: "chevron.left").frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
                 .disabled(!(appState.activeWindow?.canGoBack ?? false))
                 .hoverEffect(.highlight)
 
-                Button {
-                    appState.reloadTrigger &+= 1
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                Button { appState.reloadTrigger &+= 1 } label: {
+                    Image(systemName: "arrow.clockwise").frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
                 .hoverEffect(.highlight)
 
-                Button {
-                    appState.forwardTrigger &+= 1
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                Button { appState.forwardTrigger &+= 1 } label: {
+                    Image(systemName: "chevron.right").frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
                 .disabled(!(appState.activeWindow?.canGoForward ?? false))
                 .hoverEffect(.highlight)
@@ -319,7 +270,7 @@ struct ContentView: View {
     }
 
     private var minimalFloatingDock: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             ZStack(alignment: .topTrailing) {
                 dockButton(icon: "plus", active: appState.showQuickMenu) {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
@@ -339,9 +290,7 @@ struct ContentView: View {
             }
 
             dockButton(icon: "magnifyingglass", active: appState.showAddressBar) {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    appState.showAddressBar.toggle()
-                }
+                withAnimation(.easeOut(duration: 0.2)) { appState.showAddressBar.toggle() }
             }
 
             dockButton(icon: "eyeglasses", active: appState.isVRMode) {
@@ -354,13 +303,7 @@ struct ContentView: View {
                 }
             }
 
-            dockButton(icon: "scope", active: false) {
-                appState.recenter()
-            }
-
-            dockButton(icon: appState.isPinned ? "pin.fill" : "pin.slash", active: appState.isPinned) {
-                appState.isPinned.toggle()
-            }
+            dockButton(icon: "scope", active: false) { appState.recenter() }
 
             dockButton(icon: "slider.horizontal.3", active: appState.showQuickSettings) {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {

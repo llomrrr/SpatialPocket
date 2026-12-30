@@ -20,16 +20,18 @@ struct SpatialWindowItem: Identifiable, Equatable {
     var urlString: String
     var kind: WindowKind
     var navigationToken: Int
+    var isPinned: Bool = true
     var isLoading: Bool = false
     var canGoBack: Bool = false
     var canGoForward: Bool = false
 
-    init(id: UUID = UUID(), title: String, urlString: String, kind: WindowKind, navigationToken: Int = 1) {
+    init(id: UUID = UUID(), title: String, urlString: String, kind: WindowKind, navigationToken: Int = 1, isPinned: Bool = true) {
         self.id = id
         self.title = title
         self.urlString = urlString
         self.kind = kind
         self.navigationToken = navigationToken
+        self.isPinned = isPinned
     }
 }
 
@@ -41,12 +43,11 @@ final class AppState: ObservableObject {
 
     @Published var environmentMode: EnvironmentMode = .ar
     @Published var immersionDim: Double = 0.0
-    @Published var isPinned: Bool = true
+    @Published var occlusionEnabled: Bool = true
     @Published var isVRMode: Bool = false
-    @Published var vrPassthroughAR: Bool = true
     @Published var vrIPD: Double = 0.0
     @Published var vrZoom: Double = 1.0
-    @Published var vrRecenterTrigger: Int = 0
+    @Published var vrLensCurve: Double = 0.35
     @Published var recenterTrigger: Int = 0
 
     @Published var showQuickMenu: Bool = false
@@ -65,7 +66,8 @@ final class AppState: ObservableObject {
             title: "YouTube",
             urlString: "https://www.youtube.com",
             kind: .youtube,
-            navigationToken: 1
+            navigationToken: 1,
+            isPinned: true
         )
         self.windows = [initial]
         self.activeWindowID = initial.id
@@ -102,7 +104,8 @@ final class AppState: ObservableObject {
                 title: title,
                 urlString: urlString,
                 kind: kind,
-                navigationToken: 1
+                navigationToken: 1,
+                isPinned: true
             )
             windows.append(item)
             activeWindowID = item.id
@@ -125,12 +128,18 @@ final class AppState: ObservableObject {
         urlInput = item.urlString
     }
 
+    func toggleWindowPin(id: UUID) {
+        guard let idx = windows.firstIndex(where: { $0.id == id }) else { return }
+        windows[idx].isPinned.toggle()
+    }
+
     func closeWindow(id: UUID) {
         if windows.count <= 1 {
             if let idx = windows.firstIndex(where: { $0.id == id }) {
                 windows[idx].title = "YouTube"
                 windows[idx].urlString = "https://www.youtube.com"
                 windows[idx].kind = .youtube
+                windows[idx].isPinned = true
                 windows[idx].navigationToken &+= 1
                 urlInput = windows[idx].urlString
             }
