@@ -17,7 +17,6 @@ enum SpatialFullscreenJS {
             Object.defineProperty(document, 'webkitFullscreenEnabled', { get: function() { return true; }, configurable: true });
         } catch(e) {}
 
-        var isFS = false;
         var fsStyle = document.createElement('style');
         fsStyle.textContent = `
           html.__spatial_fs, body.__spatial_fs { overflow: hidden !important; background: #000 !important; }
@@ -42,7 +41,6 @@ enum SpatialFullscreenJS {
             currentTarget.classList.add('__spatial_fs_target');
             document.documentElement.classList.add('__spatial_fs');
             document.body && document.body.classList.add('__spatial_fs');
-            isFS = true;
             try {
                 Object.defineProperty(document, 'fullscreenElement', { get: function() { return currentTarget; }, configurable: true });
                 Object.defineProperty(document, 'webkitFullscreenElement', { get: function() { return currentTarget; }, configurable: true });
@@ -58,7 +56,6 @@ enum SpatialFullscreenJS {
             currentTarget = null;
             document.documentElement.classList.remove('__spatial_fs');
             document.body && document.body.classList.remove('__spatial_fs');
-            isFS = false;
             try {
                 Object.defineProperty(document, 'fullscreenElement', { get: function() { return null; }, configurable: true });
                 Object.defineProperty(document, 'webkitFullscreenElement', { get: function() { return null; }, configurable: true });
@@ -143,11 +140,73 @@ final class CornerArcResizeHandle: UIView {
     }
 }
 
+final class FloatingDragPill: UIView {
+    private let pillLayer = UIView()
+    private var isHighlighted = false
+    private var isSnapped = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = true
+
+        pillLayer.backgroundColor = UIColor.white.withAlphaComponent(0.72)
+        pillLayer.layer.cornerRadius = 3.0
+        pillLayer.layer.shadowColor = UIColor.black.cgColor
+        pillLayer.layer.shadowOpacity = 0.55
+        pillLayer.layer.shadowRadius = 6
+        pillLayer.layer.shadowOffset = CGSize(width: 0, height: 2)
+        pillLayer.isUserInteractionEnabled = false
+        addSubview(pillLayer)
+
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        addGestureRecognizer(hover)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let pw: CGFloat = 112
+        let ph: CGFloat = 6
+        pillLayer.frame = CGRect(x: (bounds.width - pw) * 0.5, y: (bounds.height - ph) * 0.5, width: pw, height: ph)
+    }
+
+    func setVisualState(highlighted: Bool, snappedToWall: Bool) {
+        guard isHighlighted != highlighted || isSnapped != snappedToWall else { return }
+        isHighlighted = highlighted
+        isSnapped = snappedToWall
+        UIView.animate(withDuration: 0.14) {
+            if snappedToWall {
+                self.pillLayer.backgroundColor = UIColor.systemCyan.withAlphaComponent(0.98)
+            } else if highlighted {
+                self.pillLayer.backgroundColor = UIColor.white
+            } else {
+                self.pillLayer.backgroundColor = UIColor.white.withAlphaComponent(0.72)
+            }
+            self.pillLayer.transform = (highlighted || snappedToWall)
+                ? CGAffineTransform(scaleX: 1.08, y: 1.2)
+                : .identity
+        }
+    }
+
+    @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
+        switch gesture.state {
+        case .began, .changed:
+            setVisualState(highlighted: true, snappedToWall: isSnapped)
+        default:
+            setVisualState(highlighted: false, snappedToWall: isSnapped)
+        }
+    }
+}
+
 final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     let id: UUID
+    let rootView: UIView
     let container: UIView
-    let topBar: UIView
-    let titleLabel: UILabel
+    let dragPill: FloatingDragPill
     let closeButton: UIButton
     let resizeHandle: CornerArcResizeHandle
     let webView: WKWebView
@@ -157,6 +216,9 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     var scale: CGFloat = 1.0
     var savedScaleBeforeFS: CGFloat = 1.0
     var isVideoFullscreen: Bool = false
+    var isWallMounted: Bool = false {
+        didSet { updateShadowStyle() }
+    }
     var gyroYawOffset: Float = 0.0
     var gyroPitchOffset: Float = 0.0
     var lastCorners: [CGPoint] = []
@@ -168,18 +230,18 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     var onNavigationState: ((UUID, Bool, Bool, Bool, String?) -> Void)?
     var onClose: ((UUID) -> Void)?
 
-    // Higher native Retina resolution for crisper desktop YouTube / Netflix
     static let baseWidth: CGFloat = 720
-    static let topBarHeight: CGFloat = 32
-    static let baseHeight: CGFloat = 420
+    static let screenHeight: CGFloat = 404
+    static let barSpaceBelow: CGFloat = 30
+    static let baseHeight: CGFloat = screenHeight + barSpaceBelow
 
     init(item: SpatialWindowItem, slotIndex: Int) {
         self.id = item.id
-        self.container = UIView(frame: CGRect(x: 0, y: 0, width: Self.baseWidth, height: Self.baseHeight))
-        self.topBar = UIView(frame: CGRect(x: 0, y: 0, width: Self.baseWidth, height: Self.topBarHeight))
-        self.titleLabel = UILabel()
+        self.rootView = UIView(frame: CGRect(x: 0, y: 0, width: Self.baseWidth, height: Self.baseHeight))
+        self.container = UIView(frame: CGRect(x: 0, y: 0, width: Self.baseWidth, height: Self.screenHeight))
+        self.dragPill = FloatingDragPill(frame: CGRect(x: (Self.baseWidth - 180) * 0.5, y: Self.screenHeight + 2, width: 180, height: 26))
         self.closeButton = UIButton(type: .system)
-        self.resizeHandle = CornerArcResizeHandle(frame: CGRect(x: Self.baseWidth - 56, y: Self.baseHeight - 56, width: 56, height: 56))
+        self.resizeHandle = CornerArcResizeHandle(frame: CGRect(x: Self.baseWidth - 56, y: Self.screenHeight - 56, width: 56, height: 56))
 
         let slotOffsets: [(Float, Float)] = [
             (0.0, 0.0),
@@ -204,47 +266,30 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         config.userContentController = ucc
 
         self.webView = WKWebView(
-            frame: CGRect(x: 0, y: Self.topBarHeight, width: Self.baseWidth, height: Self.baseHeight - Self.topBarHeight),
+            frame: CGRect(x: 0, y: 0, width: Self.baseWidth, height: Self.screenHeight),
             configuration: config
         )
 
         super.init()
         ucc.add(self, name: "spatialFullscreen")
 
-        container.backgroundColor = UIColor(white: 0.07, alpha: 0.96)
+        rootView.backgroundColor = .clear
+        rootView.clipsToBounds = false
+        rootView.layer.anchorPoint = .zero
+        rootView.layer.position = .zero
+        rootView.bounds = CGRect(x: 0, y: 0, width: Self.baseWidth, height: Self.baseHeight)
+        rootView.layer.contentsScale = UIScreen.main.scale
+        rootView.layer.allowsEdgeAntialiasing = true
+        rootView.layer.shadowPath = UIBezierPath(roundedRect: container.bounds, cornerRadius: 24).cgPath
+        rootView.isHidden = true
+
+        container.backgroundColor = UIColor(white: 0.06, alpha: 0.96)
         container.clipsToBounds = true
-        container.layer.anchorPoint = .zero
-        container.layer.position = .zero
-        container.bounds = CGRect(x: 0, y: 0, width: Self.baseWidth, height: Self.baseHeight)
         container.layer.cornerRadius = 24
         container.layer.minificationFilter = .trilinear
         container.layer.magnificationFilter = .trilinear
         container.layer.contentsScale = UIScreen.main.scale
         container.layer.allowsEdgeAntialiasing = true
-        container.isHidden = true
-
-        topBar.backgroundColor = UIColor.white.withAlphaComponent(0.09)
-        topBar.isUserInteractionEnabled = true
-
-        let grabPill = UIView(frame: CGRect(x: (Self.baseWidth - 64) * 0.5, y: 13, width: 64, height: 5))
-        grabPill.backgroundColor = UIColor.white.withAlphaComponent(0.5)
-        grabPill.layer.cornerRadius = 2.5
-        grabPill.isUserInteractionEnabled = false
-        topBar.addSubview(grabPill)
-
-        titleLabel.text = item.title
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.textColor = UIColor.white.withAlphaComponent(0.88)
-        titleLabel.frame = CGRect(x: 16, y: 0, width: 240, height: Self.topBarHeight)
-        topBar.addSubview(titleLabel)
-
-        let imgConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .bold)
-        closeButton.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: imgConfig), for: .normal)
-        closeButton.tintColor = UIColor.white.withAlphaComponent(0.8)
-        closeButton.frame = CGRect(x: Self.baseWidth - 40, y: 2, width: 28, height: 28)
-        closeButton.isPointerInteractionEnabled = true
-        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        topBar.addSubview(closeButton)
 
         webView.isOpaque = false
         webView.backgroundColor = .clear
@@ -252,12 +297,26 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.navigationDelegate = self
         webView.uiDelegate = self
-
         container.addSubview(webView)
-        container.addSubview(topBar)
         container.addSubview(resizeHandle)
 
+        let imgConfig = UIImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+        closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: imgConfig), for: .normal)
+        closeButton.tintColor = UIColor.white.withAlphaComponent(0.9)
+        closeButton.backgroundColor = UIColor.white.withAlphaComponent(0.22)
+        closeButton.layer.cornerRadius = 12
+        closeButton.layer.borderWidth = 0.8
+        closeButton.layer.borderColor = UIColor.white.withAlphaComponent(0.32).cgColor
+        closeButton.frame = CGRect(x: (Self.baseWidth * 0.5) - 96, y: Self.screenHeight + 3, width: 24, height: 24)
+        closeButton.isPointerInteractionEnabled = true
+        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+
+        rootView.addSubview(container)
+        rootView.addSubview(dragPill)
+        rootView.addSubview(closeButton)
+
         updateBorderStyle()
+        updateShadowStyle()
     }
 
     func cleanup() {
@@ -281,10 +340,23 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
 
     private func updateBorderStyle() {
-        container.layer.borderWidth = isSelected ? 1.8 : 1.0
+        container.layer.borderWidth = isSelected ? 1.6 : 0.9
         container.layer.borderColor = isSelected
-            ? UIColor.systemCyan.withAlphaComponent(0.75).cgColor
-            : UIColor.white.withAlphaComponent(0.32).cgColor
+            ? UIColor.systemCyan.withAlphaComponent(0.70).cgColor
+            : UIColor.white.withAlphaComponent(0.28).cgColor
+    }
+
+    private func updateShadowStyle() {
+        rootView.layer.shadowColor = UIColor.black.cgColor
+        if isWallMounted {
+            rootView.layer.shadowOpacity = 0.62
+            rootView.layer.shadowRadius = 15
+            rootView.layer.shadowOffset = CGSize(width: 0, height: 8)
+        } else {
+            rootView.layer.shadowOpacity = 0.48
+            rootView.layer.shadowRadius = 24
+            rootView.layer.shadowOffset = CGSize(width: 0, height: 14)
+        }
     }
 
     @objc private func closeTapped() {
@@ -292,9 +364,6 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
 
     func loadIfNeeded(item: SpatialWindowItem) {
-        if titleLabel.text != item.title {
-            titleLabel.text = item.title
-        }
         if item.navigationToken != lastNavigationToken {
             lastNavigationToken = item.navigationToken
             if let url = URL(string: item.urlString) {
@@ -429,7 +498,6 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
             headTracker.stop()
             if !arRunning { startAR() }
         } else {
-            // Physically shut off camera & LiDAR in Black / Cinema mode!
             if arRunning { stopAR() }
             if !headTracker.isRunning { headTracker.start() }
         }
@@ -466,20 +534,6 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
         arRunning = false
         arView.session.pause()
         arView.isHidden = true
-    }
-
-    private func startGyro() {
-        guard motionManager.isDeviceMotionAvailable else { return }
-        gyroRunning = true
-        gyroBaseAttitude = nil
-        motionManager.deviceMotionUpdateInterval = 1.0 / 60.0
-        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical)
-    }
-
-    private func headTracker.stop() {
-        gyroRunning = false
-        motionManager.stopDeviceMotionUpdates()
-        gyroBaseAttitude = nil
     }
 
     private func startDisplayLink() {
@@ -526,7 +580,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
                 arView.session.remove(anchor: anchor)
             }
             node.cleanup()
-            node.container.removeFromSuperview()
+            node.rootView.removeFromSuperview()
             nodes.removeValue(forKey: id)
         }
 
@@ -550,7 +604,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
                     NSNumber(value: UITouch.TouchType.direct.rawValue),
                     NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)
                 ]
-                node.topBar.addGestureRecognizer(panDrag)
+                node.dragPill.addGestureRecognizer(panDrag)
 
                 let panResize = UIPanGestureRecognizer(target: self, action: #selector(handleCornerResize(_:)))
                 panResize.allowedTouchTypes = [
@@ -562,9 +616,9 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
                 let tapSelect = UITapGestureRecognizer(target: self, action: #selector(handleWindowTap(_:)))
                 tapSelect.cancelsTouchesInView = false
                 tapSelect.delegate = self
-                node.container.addGestureRecognizer(tapSelect)
+                node.rootView.addGestureRecognizer(tapSelect)
 
-                addSubview(node.container)
+                addSubview(node.rootView)
                 nodes[item.id] = node
                 placeAnchorIfReady(for: node, slotIndex: index)
             }
@@ -578,7 +632,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
 
         if let activeID = activeID, activeID != lastBroughtToFrontID, let activeNode = nodes[activeID] {
             lastBroughtToFrontID = activeID
-            bringSubviewToFront(activeNode.container)
+            bringSubviewToFront(activeNode.rootView)
         }
 
         if state.recenterTrigger != lastRecenterTrigger {
@@ -610,14 +664,14 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
         }
         if lastBroughtToFrontID != id, let node = nodes[id] {
             lastBroughtToFrontID = id
-            bringSubviewToFront(node.container)
+            bringSubviewToFront(node.rootView)
         }
         onSelectWindow?(id)
     }
 
     private func nodeFor(subview: UIView?) -> SpatialWindowNode? {
         guard let v = subview else { return nil }
-        return nodes.values.first { $0.container === v || $0.topBar === v || $0.resizeHandle === v }
+        return nodes.values.first { $0.rootView === v || $0.container === v || $0.dragPill === v || $0.resizeHandle === v }
     }
 
     @objc private func handleWindowTap(_ gesture: UITapGestureRecognizer) {
@@ -643,30 +697,89 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
         }
     }
 
+    private func wallMountedTransform(at screenPoint: CGPoint, cameraTransform: simd_float4x4) -> simd_float4x4? {
+        let query = arView.raycastQuery(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .vertical)
+            ?? arView.raycastQuery(from: screenPoint, allowing: .estimatedPlane, alignment: .vertical)
+        guard let q = query,
+              let hit = arView.session.raycast(q).first else {
+            return nil
+        }
+
+        let hitPos = SIMD3<Float>(
+            hit.worldTransform.columns.3.x,
+            hit.worldTransform.columns.3.y,
+            hit.worldTransform.columns.3.z
+        )
+        let camPos = SIMD3<Float>(
+            cameraTransform.columns.3.x,
+            cameraTransform.columns.3.y,
+            cameraTransform.columns.3.z
+        )
+
+        var normal = SIMD3<Float>(
+            hit.worldTransform.columns.1.x,
+            hit.worldTransform.columns.1.y,
+            hit.worldTransform.columns.1.z
+        )
+        normal.y = 0
+        if simd_length(normal) < 0.01 { return nil }
+        normal = simd_normalize(normal)
+
+        let toCam = camPos - hitPos
+        if simd_dot(normal, toCam) < 0 { normal = -normal }
+
+        let dist = simd_length(toCam)
+        guard dist > 0.55 && dist < 8.0 else { return nil }
+
+        let up = SIMD3<Float>(0, 1, 0)
+        let right = simd_normalize(simd_cross(up, normal))
+        let trueUp = simd_normalize(simd_cross(normal, right))
+        let mountedPos = hitPos + normal * 0.025
+
+        var result = matrix_identity_float4x4
+        result.columns.0 = SIMD4<Float>(right.x, right.y, right.z, 0)
+        result.columns.1 = SIMD4<Float>(trueUp.x, trueUp.y, trueUp.z, 0)
+        result.columns.2 = SIMD4<Float>(normal.x, normal.y, normal.z, 0)
+        result.columns.3 = SIMD4<Float>(mountedPos.x, mountedPos.y, mountedPos.z, 1)
+        return result
+    }
+
     @objc private func handleWindowDrag(_ gesture: UIPanGestureRecognizer) {
         guard let node = nodeFor(subview: gesture.view) else { return }
         if currentMode == .ar {
             guard let frame = arView.session.currentFrame else { return }
+            let dragPoint = gesture.location(in: self)
+
             switch gesture.state {
             case .began:
                 isDraggingWindow = true
                 focusWindow(id: node.id)
                 dragStartTransform = node.anchorTransform
+                node.dragPill.setVisualState(highlighted: true, snappedToWall: node.isWallMounted)
             case .changed:
-                let t = gesture.translation(in: self)
-                let camRight = SIMD3<Float>(frame.camera.transform.columns.0.x, frame.camera.transform.columns.0.y, frame.camera.transform.columns.0.z)
-                let camUp = SIMD3<Float>(frame.camera.transform.columns.1.x, frame.camera.transform.columns.1.y, frame.camera.transform.columns.1.z)
-                let scaleFactor: Float = 0.0022
-                let offset = camRight * Float(t.x) * scaleFactor - camUp * Float(t.y) * scaleFactor
+                let wallCheckPoint = CGPoint(x: dragPoint.x, y: max(dragPoint.y - 120, 20))
+                if let wallTransform = wallMountedTransform(at: wallCheckPoint, cameraTransform: frame.camera.transform) {
+                    node.anchorTransform = wallTransform
+                    node.isWallMounted = true
+                    node.dragPill.setVisualState(highlighted: true, snappedToWall: true)
+                } else {
+                    let t = gesture.translation(in: self)
+                    let camRight = SIMD3<Float>(frame.camera.transform.columns.0.x, frame.camera.transform.columns.0.y, frame.camera.transform.columns.0.z)
+                    let camUp = SIMD3<Float>(frame.camera.transform.columns.1.x, frame.camera.transform.columns.1.y, frame.camera.transform.columns.1.z)
+                    let scaleFactor: Float = 0.0022
+                    let offset = camRight * Float(t.x) * scaleFactor - camUp * Float(t.y) * scaleFactor
 
-                var nextTransform = dragStartTransform
-                nextTransform.columns.3.x += offset.x
-                nextTransform.columns.3.y += offset.y
-                nextTransform.columns.3.z += offset.z
-                // Update in-memory only during drag (no ARAnchor churn = zero jitter!)
-                node.anchorTransform = nextTransform
+                    var nextTransform = dragStartTransform
+                    nextTransform.columns.3.x += offset.x
+                    nextTransform.columns.3.y += offset.y
+                    nextTransform.columns.3.z += offset.z
+                    node.anchorTransform = nextTransform
+                    node.isWallMounted = false
+                    node.dragPill.setVisualState(highlighted: true, snappedToWall: false)
+                }
             case .ended, .cancelled:
                 isDraggingWindow = false
+                node.dragPill.setVisualState(highlighted: false, snappedToWall: node.isWallMounted)
                 if let old = node.anchor { arView.session.remove(anchor: old) }
                 let committed = ARAnchor(name: "SpatialWindow-\(node.id.uuidString)", transform: node.anchorTransform)
                 arView.session.add(anchor: committed)
@@ -680,12 +793,13 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
                 focusWindow(id: node.id)
                 dragStartGyroYaw = node.gyroYawOffset
                 dragStartGyroPitch = node.gyroPitchOffset
+                node.dragPill.setVisualState(highlighted: true, snappedToWall: false)
             case .changed:
                 let t = gesture.translation(in: self)
                 node.gyroYawOffset = dragStartGyroYaw + Float(t.x) * 0.003
                 node.gyroPitchOffset = dragStartGyroPitch - Float(t.y) * 0.003
             default:
-                break
+                node.dragPill.setVisualState(highlighted: false, snappedToWall: false)
             }
         }
     }
@@ -725,6 +839,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
         arView.session.add(anchor: anchor)
         node.anchor = anchor
         node.anchorTransform = target
+        node.isWallMounted = false
         node.lastCorners.removeAll()
     }
 
@@ -778,7 +893,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
         }
 
         guard let frame = arView.session.currentFrame else {
-            for node in nodes.values where !node.container.isHidden { node.container.isHidden = true }
+            for node in nodes.values where !node.rootView.isHidden { node.rootView.isHidden = true }
             return
         }
 
@@ -786,7 +901,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
 
         for node in nodes.values {
             guard node.anchor != nil else {
-                node.container.isHidden = true
+                node.rootView.isHidden = true
                 continue
             }
 
@@ -817,7 +932,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
             }
 
             guard valid, screenCorners.count == 4 else {
-                node.container.isHidden = true
+                node.rootView.isHidden = true
                 continue
             }
 
@@ -827,10 +942,9 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
                     .map { hypot($0.x - $1.x, $0.y - $1.y) }
                     .max() ?? 999
                 if maxDelta < wakeDeadbandPoints {
-                    if node.container.isHidden { node.container.isHidden = false }
+                    if node.rootView.isHidden { node.rootView.isHidden = false }
                     continue
                 }
-                // Gentle stabilization ONLY for tiny multi-window shimmer
                 if maxDelta < smoothThresholdPoints {
                     let alpha: CGFloat = 0.72
                     targetCorners = zip(node.lastCorners, screenCorners).map { prev, curr in
@@ -843,15 +957,15 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
                 srcSize: CGSize(width: SpatialWindowNode.baseWidth, height: SpatialWindowNode.baseHeight),
                 dst: targetCorners
             ), isValidTransform(transform) else {
-                node.container.isHidden = true
+                node.rootView.isHidden = true
                 continue
             }
 
             node.lastCorners = targetCorners
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            node.container.isHidden = false
-            node.container.layer.transform = transform
+            node.rootView.isHidden = false
+            node.rootView.layer.transform = transform
             CATransaction.commit()
         }
     }
@@ -875,8 +989,8 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            node.container.isHidden = false
-            node.container.layer.transform = CATransform3DConcat(
+            node.rootView.isHidden = false
+            node.rootView.layer.transform = CATransform3DConcat(
                 CATransform3DMakeScale(sx, sy, 1),
                 CATransform3DMakeTranslation(tx, ty, 0)
             )
@@ -902,8 +1016,8 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, UIGestureRecognizerD
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            node.container.isHidden = false
-            node.container.layer.transform = CATransform3DConcat(
+            node.rootView.isHidden = false
+            node.rootView.layer.transform = CATransform3DConcat(
                 CATransform3DMakeScale(sx, sy, 1),
                 CATransform3DMakeTranslation(tx, ty, 0)
             )
