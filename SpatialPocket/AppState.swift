@@ -8,7 +8,6 @@ enum EnvironmentMode: String, CaseIterable, Identifiable {
     case cinema = "Cinema"
 
     var id: String { rawValue }
-
     var icon: String {
         switch self {
         case .passthrough: return "camera.viewfinder"
@@ -23,40 +22,66 @@ struct BrowserTab: Identifiable, Equatable {
     var title: String
     var urlString: String
     var offset: CGSize = .zero
-    var scale: CGFloat = 1.0
-    var isVisible: Bool = true
+    var scaleMultiplier: CGFloat = 1.0
 }
 
 final class AppState: ObservableObject {
     @Published var tabs: [BrowserTab] = [
-        BrowserTab(title: "YouTube", urlString: "https://m.youtube.com")
+        BrowserTab(title: "YouTube", urlString: "https://www.youtube.com")
     ]
     @Published var activeTabID: UUID?
+    @Published var urlBarText: String = "https://www.youtube.com"
     @Published var environmentMode: EnvironmentMode = .passthrough
     @Published var immersionDim: Double = 0.0
     @Published var isPinned: Bool = true
     @Published var recenterTrigger: Int = 0
     @Published var showQuickSettings: Bool = false
+    @Published var showTabStrip: Bool = false
     @Published var brightness: Double = Double(UIScreen.main.brightness)
-    @Published var vrModeEnabled: Bool = false
 
     init() {
         activeTabID = tabs.first?.id
     }
 
-    func addTab(title: String = "New Tab", url: String = "https://www.google.com") {
-        let idx = tabs.count
-        let initialOffset = CGSize(width: CGFloat((idx % 3) - 1) * 36, height: CGFloat(idx) * 20)
-        let tab = BrowserTab(title: title, urlString: url, offset: initialOffset)
+    var activeTabIndex: Int? {
+        tabs.firstIndex { $0.id == activeTabID }
+    }
+
+    func navigateActiveTab(to raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = activeTabIndex else { return }
+
+        let target: String
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            target = trimmed
+        } else if trimmed.contains(".") && !trimmed.contains(" ") {
+            target = "https://" + trimmed
+        } else {
+            let q = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+            target = "https://www.google.com/search?q=\(q)"
+        }
+
+        tabs[idx].urlString = target
+        urlBarText = target
+        if let host = URL(string: target)?.host {
+            tabs[idx].title = host.replacingOccurrences(of: "www.", with: "")
+        }
+    }
+
+    func addTab(title: String = "Google", url: String = "https://www.google.com") {
+        let offsetStep = CGFloat(tabs.count % 3 - 1) * 40
+        let tab = BrowserTab(title: title, urlString: url, offset: CGSize(width: offsetStep, height: 0))
         tabs.append(tab)
         activeTabID = tab.id
+        urlBarText = url
     }
 
     func closeTab(_ id: UUID) {
         guard tabs.count > 1 else { return }
         tabs.removeAll { $0.id == id }
-        if activeTabID == id {
-            activeTabID = tabs.first?.id
+        if activeTabID == id, let first = tabs.first {
+            activeTabID = first.id
+            urlBarText = first.urlString
         }
     }
 
@@ -72,6 +97,5 @@ struct SystemVolumeSlider: UIViewRepresentable {
         view.tintColor = .white
         return view
     }
-
     func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }
