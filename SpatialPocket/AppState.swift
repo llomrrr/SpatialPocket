@@ -11,7 +11,6 @@ enum EnvironmentMode: String, CaseIterable, Identifiable {
 enum WindowKind: String, Equatable {
     case youtube
     case netflix
-    case shareScreen
     case web
 }
 
@@ -43,12 +42,15 @@ final class AppState: ObservableObject {
     @Published var environmentMode: EnvironmentMode = .ar
     @Published var immersionDim: Double = 0.0
     @Published var isPinned: Bool = true
+    @Published var isVRMode: Bool = false
+    @Published var vrIPD: Double = 0.0
+    @Published var vrZoom: Double = 1.0
+    @Published var vrRecenterTrigger: Int = 0
     @Published var recenterTrigger: Int = 0
 
     @Published var showQuickMenu: Bool = false
     @Published var showAddressBar: Bool = false
     @Published var showQuickSettings: Bool = false
-    @Published var isScanningQR: Bool = false
 
     @Published var brightness: Double = Double(UIScreen.main.brightness)
     @Published var backTrigger: Int = 0
@@ -106,7 +108,6 @@ final class AppState: ObservableObject {
             urlInput = urlString
         }
         showQuickMenu = false
-        isScanningQR = false
     }
 
     func openYouTube() {
@@ -115,20 +116,6 @@ final class AppState: ObservableObject {
 
     func openNetflix() {
         openWindow(kind: .netflix, title: "Netflix", urlString: "https://www.netflix.com")
-    }
-
-    func startQRScan() {
-        showQuickMenu = false
-        showQuickSettings = false
-        showAddressBar = false
-        isScanningQR = true
-    }
-
-    func handleScannedQR(_ payload: String) {
-        let cleaned = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.hasPrefix("http://") || cleaned.hasPrefix("https://") else { return }
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        openWindow(kind: .shareScreen, title: "PC Control", urlString: cleaned)
     }
 
     func selectWindow(id: UUID) {
@@ -170,11 +157,13 @@ final class AppState: ObservableObject {
 
     func updateNavigationState(id: UUID, isLoading: Bool, canBack: Bool, canForward: Bool, urlStr: String?) {
         guard let idx = windows.firstIndex(where: { $0.id == id }) else { return }
-        windows[idx].isLoading = isLoading
-        windows[idx].canGoBack = canBack
-        windows[idx].canGoForward = canForward
+        if windows[idx].isLoading != isLoading { windows[idx].isLoading = isLoading }
+        if windows[idx].canGoBack != canBack { windows[idx].canGoBack = canBack }
+        if windows[idx].canGoForward != canForward { windows[idx].canGoForward = canForward }
         if id == activeWindowID, let urlStr = urlStr, !urlStr.isEmpty {
-            urlInput = urlStr
+            if windows[idx].urlString != urlStr {
+                windows[idx].urlString = urlStr
+            }
         }
     }
 

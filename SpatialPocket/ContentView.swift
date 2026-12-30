@@ -14,86 +14,133 @@ struct SystemVolumeSlider: UIViewRepresentable {
 
 struct ContentView: View {
     @StateObject private var appState = AppState()
+    @State private var showVRControls = true
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                SpatialARView(appState: appState)
-                    .ignoresSafeArea()
-                    .clipped()
-                    .zIndex(0)
+                if appState.isVRMode {
+                    VRBoxView(appState: appState)
+                        .ignoresSafeArea()
+                        .clipped()
+                        .zIndex(0)
 
-                if appState.isScanningQR {
-                    qrScannerOverlay
-                        .zIndex(90)
-                }
+                    vrOverlayControls
+                        .padding(.bottom, max(geo.safeAreaInsets.bottom, 10))
+                        .zIndex(100)
+                } else {
+                    SpatialARView(appState: appState)
+                        .ignoresSafeArea()
+                        .clipped()
+                        .zIndex(0)
 
-                VStack(spacing: 10) {
-                    if appState.showAddressBar && !appState.isScanningQR {
-                        addressBarPill
-                    }
-                    Spacer()
+                    VStack(spacing: 10) {
+                        if appState.showAddressBar {
+                            addressBarPill
+                        }
+                        Spacer()
 
-                    if appState.showQuickMenu && !appState.isScanningQR {
-                        quickOpenMenu
-                            .transition(.scale(scale: 0.92).combined(with: .opacity))
-                    }
+                        if appState.showQuickMenu {
+                            quickOpenMenu
+                                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        }
 
-                    if appState.showQuickSettings && !appState.isScanningQR {
-                        quickSettingsGlassCard
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
+                        if appState.showQuickSettings {
+                            quickSettingsGlassCard
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
 
-                    if !appState.isScanningQR {
                         minimalFloatingDock
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.top, max(geo.safeAreaInsets.top, 12))
+                    .padding(.bottom, max(geo.safeAreaInsets.bottom, 12))
+                    .zIndex(100)
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, max(geo.safeAreaInsets.top, 12))
-                .padding(.bottom, max(geo.safeAreaInsets.bottom, 12))
-                .zIndex(100)
             }
         }
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
     }
 
-    private var qrScannerOverlay: some View {
-        VStack(spacing: 22) {
+    private var vrOverlayControls: some View {
+        VStack {
             Spacer()
+            if showVRControls {
+                HStack(spacing: 12) {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            appState.isVRMode = false
+                        }
+                    } label: {
+                        Label("Exit VR", systemImage: "xmark.circle.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.white, in: Capsule())
+                    }
+                    .hoverEffect(.highlight)
 
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .strokeBorder(Color.cyan, style: StrokeStyle(lineWidth: 3.5, dash: [28, 16]))
-                .frame(width: 240, height: 240)
-                .shadow(color: .cyan.opacity(0.6), radius: 14)
+                    HStack(spacing: 4) {
+                        Text("IPD")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white.opacity(0.8))
+                        Slider(value: $appState.vrIPD, in: -36...36)
+                            .frame(width: 72)
+                            .tint(.cyan)
+                    }
 
-            Text("وجّه الكاميرا على QR Code تبع الكمبيوتر")
-                .font(.subheadline.weight(.semibold))
-                .foregroundColor(.white)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
+                    HStack(spacing: 4) {
+                        Text("Size")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white.opacity(0.8))
+                        Slider(value: $appState.vrZoom, in: 0.65...1.45)
+                            .frame(width: 72)
+                            .tint(.white)
+                    }
 
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    appState.isScanningQR = false
+                    Button {
+                        appState.vrRecenterTrigger &+= 1
+                    } label: {
+                        Image(systemName: "scope")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 30, height: 30)
+                            .background(Color.white.opacity(0.18), in: Circle())
+                    }
+                    .hoverEffect(.highlight)
+
+                    Button {
+                        showVRControls = false
+                    } label: {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                            .frame(width: 30, height: 30)
+                            .background(Color.white.opacity(0.14), in: Circle())
+                    }
+                    .hoverEffect(.highlight)
                 }
-            } label: {
-                Text("إلغاء")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 10)
-                    .background(Color.white, in: Capsule())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 1))
+            } else {
+                Button {
+                    showVRControls = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white.opacity(0.65))
+                        .padding(10)
+                        .background(Color.black.opacity(0.45), in: Circle())
+                }
+                .hoverEffect(.highlight)
             }
-            .hoverEffect(.highlight)
-
-            Spacer()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.25))
     }
 
     private var addressBarPill: some View {
@@ -137,17 +184,12 @@ struct ContentView: View {
     }
 
     private var quickOpenMenu: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 18) {
             quickMenuTile(title: "YouTube", icon: "play.rectangle.fill", color: .red) {
                 appState.openYouTube()
             }
             quickMenuTile(title: "Netflix", icon: "film.fill", color: .red) {
                 appState.openNetflix()
-            }
-            quickMenuTile(title: "Share Screen", icon: "qrcode.viewfinder", color: .cyan) {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-                    appState.startQRScan()
-                }
             }
         }
         .padding(16)
@@ -171,7 +213,7 @@ struct ContentView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.white)
             }
-            .frame(width: 92)
+            .frame(width: 96)
             .padding(.vertical, 6)
         }
         .hoverEffect(.highlight)
@@ -202,6 +244,10 @@ struct ContentView: View {
                     Slider(value: $appState.immersionDim, in: 0...0.85)
                         .tint(.cyan)
                 }
+            } else {
+                Text("الكاميرا مطفية فعلياً لتوفير البطارية وتخفيف الحرارة (CoreMotion)")
+                    .font(.caption2)
+                    .foregroundColor(.green.opacity(0.9))
             }
 
             HStack {
@@ -283,6 +329,16 @@ struct ContentView: View {
             dockButton(icon: "magnifyingglass", active: appState.showAddressBar) {
                 withAnimation(.easeOut(duration: 0.2)) {
                     appState.showAddressBar.toggle()
+                }
+            }
+
+            dockButton(icon: "eyeglasses", active: appState.isVRMode) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                    appState.showQuickMenu = false
+                    appState.showQuickSettings = false
+                    appState.showAddressBar = false
+                    appState.isVRMode = true
+                    showVRControls = true
                 }
             }
 
