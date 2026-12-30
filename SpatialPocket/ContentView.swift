@@ -14,60 +14,86 @@ struct SystemVolumeSlider: UIViewRepresentable {
 
 struct ContentView: View {
     @StateObject private var appState = AppState()
-    @StateObject private var handTracker = HandTracker()
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                SpatialARView(appState: appState, handTracker: handTracker)
+                SpatialARView(appState: appState)
                     .ignoresSafeArea()
                     .clipped()
                     .zIndex(0)
 
-                // HUD Layer
-                ZStack {
-                    if appState.handTrackingEnabled, let norm = handTracker.cursorNormalized, handTracker.handDetected {
-                        Circle()
-                            .fill(handTracker.isPinching ? Color.cyan : Color.cyan.opacity(0.65))
-                            .frame(width: handTracker.isPinching ? 18 : 24, height: handTracker.isPinching ? 18 : 24)
-                            .overlay(
-                                Circle()
-                                    .stroke(Color.white, lineWidth: 2)
-                            )
-                            .shadow(color: .cyan.opacity(0.8), radius: 8)
-                            .position(x: norm.x * geo.size.width, y: norm.y * geo.size.height)
-                            .allowsHitTesting(false)
+                if appState.isScanningQR {
+                    qrScannerOverlay
+                        .zIndex(90)
+                }
+
+                VStack(spacing: 10) {
+                    if appState.showAddressBar && !appState.isScanningQR {
+                        addressBarPill
+                    }
+                    Spacer()
+
+                    if appState.showQuickMenu && !appState.isScanningQR {
+                        quickOpenMenu
+                            .transition(.scale(scale: 0.92).combined(with: .opacity))
                     }
 
-                    VStack(spacing: 10) {
-                        if appState.showAddressBar {
-                            addressBarPill
-                        }
-                        if appState.showTabStrip {
-                            tabStripPill
-                        }
-                        Spacer()
-                        if appState.showLauncher {
-                            appLauncherGrid
-                                .transition(.scale(scale: 0.92).combined(with: .opacity))
-                        }
-                        if appState.showQuickSettings {
-                            quickSettingsGlassCard
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
+                    if appState.showQuickSettings && !appState.isScanningQR {
+                        quickSettingsGlassCard
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    if !appState.isScanningQR {
                         minimalFloatingDock
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, max(geo.safeAreaInsets.top, 12))
-                    .padding(.bottom, max(geo.safeAreaInsets.bottom, 12))
                 }
+                .padding(.horizontal, 14)
+                .padding(.top, max(geo.safeAreaInsets.top, 12))
+                .padding(.bottom, max(geo.safeAreaInsets.bottom, 12))
                 .zIndex(100)
             }
         }
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
+    }
+
+    private var qrScannerOverlay: some View {
+        VStack(spacing: 22) {
+            Spacer()
+
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(Color.cyan, style: StrokeStyle(lineWidth: 3.5, dash: [28, 16]))
+                .frame(width: 240, height: 240)
+                .shadow(color: .cyan.opacity(0.6), radius: 14)
+
+            Text("وجّه الكاميرا على QR Code تبع الكمبيوتر")
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: Capsule())
+
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    appState.isScanningQR = false
+                }
+            } label: {
+                Text("إلغاء")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 10)
+                    .background(Color.white, in: Capsule())
+            }
+            .hoverEffect(.highlight)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.opacity(0.25))
     }
 
     private var addressBarPill: some View {
@@ -82,16 +108,17 @@ struct ContentView: View {
                 .submitLabel(.go)
                 .foregroundColor(.white)
                 .onSubmit {
-                    appState.navigate(to: appState.urlInput)
+                    appState.navigateActive(to: appState.urlInput)
                 }
 
             Button {
-                appState.navigate(to: appState.urlInput)
+                appState.navigateActive(to: appState.urlInput)
             } label: {
                 Image(systemName: "arrow.right.circle.fill")
                     .font(.system(size: 20))
                     .foregroundColor(.cyan)
             }
+            .hoverEffect(.highlight)
 
             Button {
                 withAnimation(.easeOut(duration: 0.2)) {
@@ -101,6 +128,7 @@ struct ContentView: View {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundColor(.white.opacity(0.6))
             }
+            .hoverEffect(.highlight)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -108,83 +136,45 @@ struct ContentView: View {
         .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 1))
     }
 
-    private var tabStripPill: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(appState.tabs) { tab in
-                    HStack(spacing: 6) {
-                        Button {
-                            appState.selectTab(tab)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: tab.icon)
-                                    .font(.caption)
-                                Text(tab.title)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                            }
-                            .foregroundColor(tab.id == appState.activeTabID ? .black : .white)
-                        }
-                        if appState.tabs.count > 1 {
-                            Button {
-                                appState.closeTab(tab)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(tab.id == appState.activeTabID ? .black.opacity(0.7) : .white.opacity(0.7))
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(tab.id == appState.activeTabID ? Color.white : Color.white.opacity(0.16), in: Capsule())
-                }
-
-                Button {
-                    appState.addTab()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(.white)
-                        .padding(8)
-                        .background(Color.white.opacity(0.2), in: Circle())
+    private var quickOpenMenu: some View {
+        HStack(spacing: 14) {
+            quickMenuTile(title: "YouTube", icon: "play.rectangle.fill", color: .red) {
+                appState.openYouTube()
+            }
+            quickMenuTile(title: "Netflix", icon: "film.fill", color: .red) {
+                appState.openNetflix()
+            }
+            quickMenuTile(title: "Share Screen", icon: "qrcode.viewfinder", color: .cyan) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                    appState.startQRScan()
                 }
             }
-            .padding(8)
         }
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.white.opacity(0.25), lineWidth: 1))
+        .padding(16)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(Color.white.opacity(0.32), lineWidth: 1))
     }
 
-    private var appLauncherGrid: some View {
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 4)
-        return LazyVGrid(columns: columns, spacing: 16) {
-            ForEach(appState.presetSites) { site in
-                Button {
-                    appState.openPreset(site)
-                } label: {
-                    VStack(spacing: 6) {
-                        ZStack {
-                            Circle()
-                                .fill(site.color.opacity(0.22))
-                                .frame(width: 54, height: 54)
-                                .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
-                            Image(systemName: site.icon)
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundColor(site.color)
-                        }
-                        Text(site.name)
-                            .font(.caption2.weight(.medium))
-                            .foregroundColor(.white.opacity(0.92))
-                            .lineLimit(1)
-                    }
+    private func quickMenuTile(title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(color.opacity(0.22))
+                        .frame(width: 58, height: 58)
+                        .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
+                    Image(systemName: icon)
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundColor(color)
                 }
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
             }
+            .frame(width: 92)
+            .padding(.vertical, 6)
         }
-        .padding(18)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(Color.white.opacity(0.3), lineWidth: 1))
-        .rotation3DEffect(.degrees(6), axis: (x: 1, y: 0, z: 0))
+        .hoverEffect(.highlight)
     }
 
     private var quickSettingsGlassCard: some View {
@@ -201,6 +191,7 @@ struct ContentView: View {
                             .padding(.vertical, 8)
                             .background(appState.environmentMode == mode ? Color.white : Color.white.opacity(0.14), in: Capsule())
                     }
+                    .hoverEffect(.highlight)
                 }
             }
 
@@ -238,7 +229,8 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                 }
-                .disabled(!appState.canGoBack)
+                .disabled(!(appState.activeWindow?.canGoBack ?? false))
+                .hoverEffect(.highlight)
 
                 Button {
                     appState.reloadTrigger &+= 1
@@ -247,6 +239,7 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                 }
+                .hoverEffect(.highlight)
 
                 Button {
                     appState.forwardTrigger &+= 1
@@ -255,34 +248,41 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                 }
-                .disabled(!appState.canGoForward)
+                .disabled(!(appState.activeWindow?.canGoForward ?? false))
+                .hoverEffect(.highlight)
             }
             .foregroundColor(.white)
             .background(Color.white.opacity(0.12), in: Capsule())
         }
         .padding(16)
+        .frame(maxWidth: 360)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.white.opacity(0.28), lineWidth: 1))
     }
 
     private var minimalFloatingDock: some View {
         HStack(spacing: 10) {
-            dockButton(icon: "square.grid.2x2.fill", active: appState.showLauncher) {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                    appState.showLauncher.toggle()
-                    appState.showQuickSettings = false
+            ZStack(alignment: .topTrailing) {
+                dockButton(icon: "plus", active: appState.showQuickMenu) {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                        appState.showQuickSettings = false
+                        appState.showQuickMenu.toggle()
+                    }
+                }
+                if appState.windows.count > 1 {
+                    Text("\(appState.windows.count)")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.black)
+                        .frame(width: 15, height: 15)
+                        .background(Color.cyan, in: Circle())
+                        .offset(x: 3, y: -3)
+                        .allowsHitTesting(false)
                 }
             }
 
             dockButton(icon: "magnifyingglass", active: appState.showAddressBar) {
                 withAnimation(.easeOut(duration: 0.2)) {
                     appState.showAddressBar.toggle()
-                }
-            }
-
-            dockButton(icon: "square.on.square", active: appState.showTabStrip) {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    appState.showTabStrip.toggle()
                 }
             }
 
@@ -294,14 +294,10 @@ struct ContentView: View {
                 appState.isPinned.toggle()
             }
 
-            dockButton(icon: "hand.raised.fill", active: appState.handTrackingEnabled) {
-                appState.handTrackingEnabled.toggle()
-            }
-
             dockButton(icon: "slider.horizontal.3", active: appState.showQuickSettings) {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
                     appState.showQuickSettings.toggle()
-                    appState.showLauncher = false
+                    appState.showQuickMenu = false
                 }
             }
         }
@@ -317,8 +313,9 @@ struct ContentView: View {
             Image(systemName: icon)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(active ? .black : .white)
-                .frame(width: 36, height: 36)
+                .frame(width: 38, height: 38)
                 .background(active ? Color.white : Color.white.opacity(0.12), in: Circle())
         }
+        .hoverEffect(.highlight)
     }
 }
