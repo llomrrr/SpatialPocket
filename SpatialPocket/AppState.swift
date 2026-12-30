@@ -29,6 +29,7 @@ final class AppState: ObservableObject {
     ]
     @Published var activeTabID: UUID?
     @Published var urlBarText: String = "https://duckduckgo.com"
+    @Published var navigationToken: Int = 0
     @Published var environmentMode: EnvironmentMode = .passthrough
     @Published var immersionDim: Double = 0.0
     @Published var isPinned: Bool = true
@@ -64,6 +65,24 @@ final class AppState: ObservableObject {
         if let host = URL(string: target)?.host {
             tabs[idx].title = host.replacingOccurrences(of: "www.", with: "")
         }
+        navigationToken += 1
+    }
+
+    func syncCurrentURL(_ newURL: String) {
+        urlBarText = newURL
+        if let idx = activeTabIndex {
+            tabs[idx].urlString = newURL
+            if let host = URL(string: newURL)?.host {
+                tabs[idx].title = host.replacingOccurrences(of: "www.", with: "")
+            }
+        }
+        // Does NOT bump navigationToken -> zero infinite reload loops!
+    }
+
+    func switchToTab(_ tab: BrowserTab) {
+        activeTabID = tab.id
+        urlBarText = tab.urlString
+        navigationToken += 1
     }
 
     func addTab(title: String = "DuckDuckGo", url: String = "https://duckduckgo.com") {
@@ -71,14 +90,14 @@ final class AppState: ObservableObject {
         tabs.append(tab)
         activeTabID = tab.id
         urlBarText = url
+        navigationToken += 1
     }
 
     func closeTab(_ id: UUID) {
         guard tabs.count > 1 else { return }
         tabs.removeAll { $0.id == id }
         if activeTabID == id, let first = tabs.first {
-            activeTabID = first.id
-            urlBarText = first.urlString
+            switchToTab(first)
         }
     }
 

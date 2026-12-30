@@ -3,19 +3,22 @@ import ARKit
 import SceneKit
 import WebKit
 
-final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate {
+final class SpatialAREngineView: UIView, WKNavigationDelegate {
     let arView = ARSCNView()
     let webContainer = UIView()
     let webView: WKWebView
 
+    private var displayLink: CADisplayLink?
     private var worldAnchor: ARAnchor?
+    private var lastQuad: [CGPoint]?
+    private let deadbandPoints: CGFloat = 0.85
     private let screenWidthMeters: Float = 0.96
     private let baseWidth: CGFloat = 580
     private let baseHeight: CGFloat = 336
 
     var isPinned: Bool = true
     var lastRecenter: Int = 0
-    var lastURL: String = ""
+    var lastNavToken: Int = -1
     var lastReload: Int = 0
     var lastBack: Int = 0
     var onURLChanged: ((String) -> Void)?
@@ -32,13 +35,14 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate
 
         self.webView = WKWebView(frame: .zero, configuration: config)
         super.init(frame: frame)
+        backgroundColor = .black
 
         // 1. ARSCNView
         arView.frame = bounds
         arView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         arView.automaticallyUpdatesLighting = false
         arView.rendersContinuously = true
-        arView.session.delegate = self
+        arView.contentScaleFactor = UIScreen.main.scale
         addSubview(arView)
 
         // 2. Environment isolation overlay
@@ -53,6 +57,10 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate
         webContainer.layer.cornerRadius = 18
         webContainer.layer.borderWidth = 1.4
         webContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.55).cgColor
+        webContainer.layer.allowsEdgeAntialiasing = true
+        webContainer.layer.contentsScale = UIScreen.main.scale
+        webContainer.layer.minificationFilter = .trilinear
+        webContainer.layer.magnificationFilter = .trilinear
         webContainer.clipsToBounds = true
         webContainer.backgroundColor = .black
 
@@ -60,12 +68,13 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
+        webView.layer.contentsScale = UIScreen.main.scale
         webView.backgroundColor = .black
         webView.scrollView.backgroundColor = .black
         webContainer.addSubview(webView)
         addSubview(webContainer)
 
-        // Start ARKit World Tracking + LiDAR + Highest FPS (60fps on iPhone Pro)
+        // Start ARKit World Tracking + LiDAR + Highest FPS (60fps)
         let arConfig = ARWorldTrackingConfiguration()
         arConfig.planeDetection = [.horizontal, .vertical]
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
@@ -81,23 +90,41 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate
             }).first {
             arConfig.videoFormat = bestFormat
             arView.preferredFramesPerSecond = bestFormat.framesPerSecond
+        } else {
+            arView.preferredFramesPerSecond = 60
         }
         arView.session.run(arConfig, options: [.resetTracking, .removeExistingAnchors])
+
+        // Synchronous Main-Thread DisplayLink (zero async frame delay)
+        let link = CADisplayLink(target: self, selector: #selector(syncWindowTransform))
+        link.preferredFramesPerSecond = 60
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        displayLink?.invalidate()
+        arView.session.pause()
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         cinemaGradient?.frame = bounds
         if !isPinned {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            webContainer.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            webContainer.layer.transform = CATransform3DIdentity
-            webContainer.center = CGPoint(x: bounds.midX, y: bounds.midY)
-            CATransaction.commit()
+            applyUnpinnedCenter()
         }
+    }
+
+    private func applyUnpinnedCenter() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        webContainer.isHidden = false
+        webContainer.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        webContainer.layer.transform = CATransform3DIdentity
+        webContainer.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        CATransaction.commit()
     }
 
     func applyEnvironment(_ mode: EnvironmentMode, dim: Double) {
@@ -146,24 +173,20 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate
             simd_float4(pos.x, pos.y, pos.z, 1)
         )
         let anchor = ARAnchor(name: "SpatialWindow", transform: anchorTransform)
+        lastQuad = nil
         worldAnchor = anchor
         arView.session.add(anchor: anchor)
     }
 
-    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+    @objc private func syncWindowTransform() {
+        guard bounds.width > 10, bounds.height > 10 else { return }
+        guard let frame = arView.session.currentFrame else { return }
+
         if worldAnchor == nil {
             recenterAnchor()
         }
         guard isPinned, let anchor = worldAnchor else {
-            DispatchQueue.main.async {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                self.webContainer.isHidden = false
-                self.webContainer.layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-                self.webContainer.layer.transform = CATransform3DIdentity
-                self.webContainer.center = CGPoint(x: self.bounds.midX, y: self.bounds.midY)
-                CATransaction.commit()
-            }
+            applyUnpinnedCenter()
             return
         }
 
@@ -176,7 +199,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate
         let camPos = simd_float3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
         let camForward = simd_normalize(-simd_float3(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z))
         if simd_dot(camForward, pos - camPos) <= 0.12 {
-            DispatchQueue.main.async { self.webContainer.isHidden = true }
+            webContainer.isHidden = true
             return
         }
 
@@ -195,17 +218,24 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate
             CGPoint(x: CGFloat(bl.x), y: CGFloat(bl.y))
         ]
 
+        // Freeze matrix when phone is stationary (eliminates sub-pixel IMU shimmer & drift)
+        if let prev = lastQuad, prev.count == 4 {
+            let maxDelta = (0..<4).map { hypot(quad[$0].x - prev[$0].x, quad[$0].y - prev[$0].y) }.max() ?? 999
+            if maxDelta < deadbandPoints {
+                return
+            }
+        }
+        lastQuad = quad
+
         guard let matrix = Self.computePerspectiveTransform(width: baseWidth, height: baseHeight, to: quad) else { return }
 
-        DispatchQueue.main.async {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            self.webContainer.isHidden = false
-            self.webContainer.layer.anchorPoint = CGPoint(x: 0, y: 0)
-            self.webContainer.layer.position = .zero
-            self.webContainer.layer.transform = matrix
-            CATransaction.commit()
-        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        webContainer.isHidden = false
+        webContainer.layer.anchorPoint = CGPoint(x: 0, y: 0)
+        webContainer.layer.position = .zero
+        webContainer.layer.transform = matrix
+        CATransaction.commit()
     }
 
     private static func computePerspectiveTransform(width w: CGFloat, height h: CGFloat, to q: [CGPoint]) -> CATransform3D? {
@@ -256,7 +286,6 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if let url = webView.url?.absoluteString {
-            lastURL = url
             onURLChanged?(url)
         }
     }
@@ -264,6 +293,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate, WKNavigationDelegate
 
 struct SpatialARView: UIViewRepresentable {
     var urlString: String
+    var navigationToken: Int
     var reloadTrigger: Int
     var backTrigger: Int
     var recenterTrigger: Int
@@ -275,7 +305,7 @@ struct SpatialARView: UIViewRepresentable {
     func makeUIView(context: Context) -> SpatialAREngineView {
         let view = SpatialAREngineView(frame: .zero)
         view.onURLChanged = onURLChanged
-        view.lastURL = urlString
+        view.lastNavToken = navigationToken
         if let url = URL(string: urlString) {
             view.webView.load(URLRequest(url: url))
         }
@@ -290,8 +320,8 @@ struct SpatialARView: UIViewRepresentable {
             uiView.lastRecenter = recenterTrigger
             uiView.recenterAnchor()
         }
-        if uiView.lastURL != urlString, let url = URL(string: urlString) {
-            uiView.lastURL = urlString
+        if uiView.lastNavToken != navigationToken, let url = URL(string: urlString) {
+            uiView.lastNavToken = navigationToken
             uiView.webView.load(URLRequest(url: url))
         }
         if uiView.lastReload != reloadTrigger {

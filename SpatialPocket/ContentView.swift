@@ -18,6 +18,7 @@ struct ContentView: View {
             ZStack {
                 SpatialARView(
                     urlString: activeURL,
+                    navigationToken: state.navigationToken,
                     reloadTrigger: reloadTrigger,
                     backTrigger: backTrigger,
                     recenterTrigger: state.recenterTrigger,
@@ -25,7 +26,7 @@ struct ContentView: View {
                     environmentMode: state.environmentMode,
                     immersionDim: state.immersionDim,
                     onURLChanged: { newURL in
-                        if !urlFocused { state.urlBarText = newURL }
+                        if !urlFocused { state.syncCurrentURL(newURL) }
                     }
                 )
                 .ignoresSafeArea()
@@ -44,6 +45,7 @@ struct ContentView: View {
                 .zIndex(100)
             }
         }
+        .background(Color.black)
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
     }
@@ -86,8 +88,7 @@ struct ContentView: View {
                 ForEach(state.tabs) { tab in
                     HStack(spacing: 6) {
                         Button {
-                            state.activeTabID = tab.id
-                            state.urlBarText = tab.urlString
+                            state.switchToTab(tab)
                         } label: {
                             Text(tab.title).font(.caption.weight(.semibold))
                         }
