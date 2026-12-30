@@ -8,6 +8,7 @@ struct SpatialPocketApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(state)
+                .background(Color.black)
                 .ignoresSafeArea()
         }
     }

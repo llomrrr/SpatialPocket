@@ -36,6 +36,7 @@ final class AppState: ObservableObject {
     @Published var recenterTrigger: Int = 0
     @Published var showQuickSettings: Bool = false
     @Published var showTabStrip: Bool = false
+    @Published var handTrackingEnabled: Bool = false
     @Published var brightness: Double = Double(UIScreen.main.brightness)
 
     init() {
@@ -76,7 +77,6 @@ final class AppState: ObservableObject {
                 tabs[idx].title = host.replacingOccurrences(of: "www.", with: "")
             }
         }
-        // Does NOT bump navigationToken -> zero infinite reload loops!
     }
 
     func switchToTab(_ tab: BrowserTab) {

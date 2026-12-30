@@ -11,10 +11,14 @@ final class SpatialAREngineView: UIView, WKNavigationDelegate {
     private var displayLink: CADisplayLink?
     private var worldAnchor: ARAnchor?
     private var lastQuad: [CGPoint]?
-    private let deadbandPoints: CGFloat = 0.85
+    private let deadbandPoints: CGFloat = 0.45
     private let screenWidthMeters: Float = 0.96
     private let baseWidth: CGFloat = 580
     private let baseHeight: CGFloat = 336
+
+    let handTracker = HandTracker()
+    var handTrackingEnabled: Bool = false
+    var onOpenPalm: (() -> Void)?
 
     var isPinned: Bool = true
     var lastRecenter: Int = 0
@@ -32,12 +36,12 @@ final class SpatialAREngineView: UIView, WKNavigationDelegate {
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsPictureInPictureMediaPlayback = true
         config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.preferences.isElementFullscreenEnabled = true
 
         self.webView = WKWebView(frame: .zero, configuration: config)
         super.init(frame: frame)
         backgroundColor = .black
 
-        // 1. ARSCNView
         arView.frame = bounds
         arView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         arView.automaticallyUpdatesLighting = false
@@ -45,18 +49,16 @@ final class SpatialAREngineView: UIView, WKNavigationDelegate {
         arView.contentScaleFactor = UIScreen.main.scale
         addSubview(arView)
 
-        // 2. Environment isolation overlay
         dimOverlay.frame = bounds
         dimOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         dimOverlay.isUserInteractionEnabled = false
         dimOverlay.backgroundColor = .clear
         addSubview(dimOverlay)
 
-        // 3. Hardware-accelerated native WKWebView container in UIKit
         webContainer.bounds = CGRect(x: 0, y: 0, width: baseWidth, height: baseHeight)
-        webContainer.layer.cornerRadius = 18
-        webContainer.layer.borderWidth = 1.4
-        webContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.55).cgColor
+        webContainer.layer.cornerRadius = 24
+        webContainer.layer.borderWidth = 1.1
+        webContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.42).cgColor
         webContainer.layer.allowsEdgeAntialiasing = true
         webContainer.layer.contentsScale = UIScreen.main.scale
         webContainer.layer.minificationFilter = .trilinear
@@ -74,13 +76,14 @@ final class SpatialAREngineView: UIView, WKNavigationDelegate {
         webContainer.addSubview(webView)
         addSubview(webContainer)
 
-        // Start ARKit World Tracking + LiDAR + Highest FPS (60fps)
         let arConfig = ARWorldTrackingConfiguration()
         arConfig.planeDetection = [.horizontal, .vertical]
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             arConfig.sceneReconstruction = .mesh
         }
         arConfig.worldAlignment = .gravity
+        arConfig.isLightEstimationEnabled = false
+        arConfig.isAutoFocusEnabled = true
         if let bestFormat = ARWorldTrackingConfiguration.supportedVideoFormats
             .sorted(by: {
                 if $0.framesPerSecond != $1.framesPerSecond {
@@ -95,11 +98,13 @@ final class SpatialAREngineView: UIView, WKNavigationDelegate {
         }
         arView.session.run(arConfig, options: [.resetTracking, .removeExistingAnchors])
 
-        // Synchronous Main-Thread DisplayLink (zero async frame delay)
         let link = CADisplayLink(target: self, selector: #selector(syncWindowTransform))
         link.preferredFramesPerSecond = 60
         link.add(to: .main, forMode: .common)
         self.displayLink = link
+
+        handTracker.onPinchDown = { [weak self] pt in self?.simulateTap(at: pt) }
+        handTracker.onOpenPalm = { [weak self] in self?.onOpenPalm?() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -182,6 +187,10 @@ final class SpatialAREngineView: UIView, WKNavigationDelegate {
         guard bounds.width > 10, bounds.height > 10 else { return }
         guard let frame = arView.session.currentFrame else { return }
 
+        if handTrackingEnabled {
+            handTracker.process(frame: frame, viewSize: bounds.size)
+        }
+
         if worldAnchor == nil {
             recenterAnchor()
         }
@@ -218,7 +227,6 @@ final class SpatialAREngineView: UIView, WKNavigationDelegate {
             CGPoint(x: CGFloat(bl.x), y: CGFloat(bl.y))
         ]
 
-        // Freeze matrix when phone is stationary (eliminates sub-pixel IMU shimmer & drift)
         if let prev = lastQuad, prev.count == 4 {
             let maxDelta = (0..<4).map { hypot(quad[$0].x - prev[$0].x, quad[$0].y - prev[$0].y) }.max() ?? 999
             if maxDelta < deadbandPoints {
@@ -236,6 +244,18 @@ final class SpatialAREngineView: UIView, WKNavigationDelegate {
         webContainer.layer.position = .zero
         webContainer.layer.transform = matrix
         CATransaction.commit()
+    }
+
+    private func simulateTap(at screenPoint: CGPoint) {
+        let localPt = webView.convert(screenPoint, from: self)
+        guard webView.bounds.contains(localPt) else { return }
+        let js = """
+        (function() {
+            var el = document.elementFromPoint(\(localPt.x), \(localPt.y));
+            if (el) { el.focus && el.focus(); el.click(); }
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     private static func computePerspectiveTransform(width w: CGFloat, height h: CGFloat, to q: [CGPoint]) -> CATransform3D? {
@@ -298,13 +318,17 @@ struct SpatialARView: UIViewRepresentable {
     var backTrigger: Int
     var recenterTrigger: Int
     var isPinned: Bool
+    var handTrackingEnabled: Bool
     var environmentMode: EnvironmentMode
     var immersionDim: Double
+    var handTracker: HandTracker
     var onURLChanged: (String) -> Void
+    var onOpenPalm: () -> Void
 
     func makeUIView(context: Context) -> SpatialAREngineView {
         let view = SpatialAREngineView(frame: .zero)
         view.onURLChanged = onURLChanged
+        view.onOpenPalm = onOpenPalm
         view.lastNavToken = navigationToken
         if let url = URL(string: urlString) {
             view.webView.load(URLRequest(url: url))
@@ -314,7 +338,17 @@ struct SpatialARView: UIViewRepresentable {
 
     func updateUIView(_ uiView: SpatialAREngineView, context: Context) {
         uiView.isPinned = isPinned
+        uiView.handTrackingEnabled = handTrackingEnabled
+        uiView.onOpenPalm = onOpenPalm
         uiView.applyEnvironment(environmentMode, dim: immersionDim)
+
+        if handTrackingEnabled {
+            handTracker.cursorPoint = uiView.handTracker.cursorPoint
+            handTracker.isPinching = uiView.handTracker.isPinching
+            handTracker.isHandVisible = uiView.handTracker.isHandVisible
+        } else {
+            handTracker.isHandVisible = false
+        }
 
         if uiView.lastRecenter != recenterTrigger {
             uiView.lastRecenter = recenterTrigger
