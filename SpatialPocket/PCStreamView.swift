@@ -226,15 +226,7 @@ final class PCStreamClient {
             waitingForIDR = false
         }
         guard let sample = makeSample(pending, fmt) else { return }
-
-        if #available(iOS 17.0, *) {
-            let r = displayLayer.sampleBufferRenderer
-            if r.status == .failed { r.flush(); waitingForIDR = true; return }
-            r.enqueue(sample)
-        } else {
-            if displayLayer.status == .failed { displayLayer.flush(); waitingForIDR = true; return }
-            displayLayer.enqueue(sample)
-        }
+        if !displayLayer.enqueueLive(sample) { waitingForIDR = true; return }
         if !showingVideo {
             showingVideo = true
             setStatus(nil)
@@ -261,8 +253,15 @@ final class PCStreamClient {
             sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil,
             sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample
         ) == noErr, let sample = sample else { return nil }
+        return sample
+    }
+}
 
-        // No timestamps on a live stream: show each frame the moment it decodes.
+/// Live display shared by PC Share and the VR right eye (ReplayKit frames).
+extension AVSampleBufferDisplayLayer {
+    /// Shows the frame the moment it decodes (live streams have no useful timestamps).
+    /// Returns false after flushing a failed decoder, so a caller can wait for the next keyframe.
+    func enqueueLive(_ sample: CMSampleBuffer) -> Bool {
         if let atts = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true), CFArrayGetCount(atts) > 0 {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(atts, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(
@@ -271,6 +270,23 @@ final class PCStreamClient {
                 Unmanaged.passUnretained(kCFBooleanTrue!).toOpaque()
             )
         }
-        return sample
+        if #available(iOS 17.0, *) {
+            let r = sampleBufferRenderer
+            if r.status == .failed { r.flush(); return false }
+            r.enqueue(sample)
+        } else {
+            if status == .failed { flush(); return false }
+            enqueue(sample)
+        }
+        return true
+    }
+
+    /// Drops queued frames and blanks the layer.
+    func clearLive() {
+        if #available(iOS 17.0, *) {
+            sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        } else {
+            flushAndRemoveImage()
+        }
     }
 }

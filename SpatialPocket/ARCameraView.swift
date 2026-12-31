@@ -9,7 +9,6 @@ import GameController
 import Combine
 import Photos
 import ReplayKit
-import CoreImage
 import Vision
 
 // MARK: - 4-Corner Homography Solver (True 3D perspective CATransform3D)
@@ -531,12 +530,12 @@ struct SpatialAREngineView: UIViewRepresentable {
         private let leftStage = UIView()
 
         // Pure live-screen copy on Right Eye (ReplayKit left-half crop!)
-        private let rightEyeImageView = UIImageView()
+        // Right eye = left half of the ReplayKit screen frame: a full-screen-sized layer inside a half-width
+        // clipping view, so the GPU shows the copy directly (no CPU crop, no main-thread hop, no fps cap).
+        private let rightEyeView = UIView()
+        private let rightEyeLayer = AVSampleBufferDisplayLayer()
         private let vrLensOverlay = VRLensOverlayView()
-        private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
         private var isCapturingVR = false
-        private var isRenderingFrame = false
-        private var lastFrameTime: TimeInterval = 0
 
         // PC Share QR scan (main thread only, except the Vision request itself)
         private var isScanningQR = false
@@ -679,12 +678,13 @@ struct SpatialAREngineView: UIViewRepresentable {
             leftStage.backgroundColor = .clear
             leftEye.addSubview(leftStage)
 
-            rightEyeImageView.backgroundColor = .black
-            rightEyeImageView.contentMode = .scaleToFill
-            rightEyeImageView.clipsToBounds = true
-            rightEyeImageView.isUserInteractionEnabled = false
-            rightEyeImageView.isHidden = true
-            host.addSubview(rightEyeImageView)
+            rightEyeView.backgroundColor = .black
+            rightEyeView.clipsToBounds = true
+            rightEyeView.isUserInteractionEnabled = false
+            rightEyeView.isHidden = true
+            rightEyeLayer.videoGravity = .resize
+            rightEyeView.layer.addSublayer(rightEyeLayer)
+            host.addSubview(rightEyeView)
 
             vrLensOverlay.isHidden = true
             host.addSubview(vrLensOverlay)
@@ -746,24 +746,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             recorder.startCapture(handler: { [weak self] sampleBuffer, bufferType, _ in
                 // ReplayKit calls this off the main thread: read a plain flag, never @MainActor AppState.
                 guard let self = self, bufferType == .video, self.isCapturingVR else { return }
-                let now = CACurrentMediaTime()
-                if now - self.lastFrameTime < 0.030 || self.isRenderingFrame { return }
-                guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-                self.lastFrameTime = now
-                self.isRenderingFrame = true
-
-                let ci = CIImage(cvPixelBuffer: pixelBuffer)
-                let leftRect = CGRect(x: 0, y: 0, width: ci.extent.width * 0.5, height: ci.extent.height)
-                let cropped = ci.cropped(to: leftRect)
-                if let cg = self.ciContext.createCGImage(cropped, from: leftRect) {
-                    let img = UIImage(cgImage: cg)
-                    DispatchQueue.main.async {
-                        self.rightEyeImageView.image = img
-                        self.isRenderingFrame = false
-                    }
-                } else {
-                    self.isRenderingFrame = false
-                }
+                _ = self.rightEyeLayer.enqueueLive(sampleBuffer)
             }, completionHandler: { [weak self] err in
                 if err != nil {
                     DispatchQueue.main.async { self?.isCapturingVR = false }
@@ -774,7 +757,7 @@ struct SpatialAREngineView: UIViewRepresentable {
         private func stopVRCaptureIfNeeded() {
             guard isCapturingVR else { return }
             isCapturingVR = false
-            rightEyeImageView.image = nil
+            rightEyeLayer.clearLive()
             RPScreenRecorder.shared().stopCapture { _ in }
         }
 
@@ -792,8 +775,9 @@ struct SpatialAREngineView: UIViewRepresentable {
             if vr {
                 let halfW = bounds.width * 0.5
                 leftEye.frame = CGRect(x: 0, y: 0, width: halfW, height: bounds.height)
-                rightEyeImageView.frame = CGRect(x: halfW + appState.vrIPD, y: 0, width: halfW, height: bounds.height)
-                rightEyeImageView.isHidden = false
+                rightEyeView.frame = CGRect(x: halfW + appState.vrIPD, y: 0, width: halfW, height: bounds.height)
+                rightEyeLayer.frame = CGRect(origin: .zero, size: bounds.size) // only its left half fits the view
+                rightEyeView.isHidden = false
                 vrLensOverlay.isHidden = false
 
                 let z = max(0.55, min(1.0, appState.vrCameraZoom))
@@ -801,7 +785,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                 arView.transform = CGAffineTransform(scaleX: z, y: z)
             } else {
                 leftEye.frame = bounds
-                rightEyeImageView.isHidden = true
+                rightEyeView.isHidden = true
                 vrLensOverlay.isHidden = true
 
                 arView.transform = .identity
