@@ -11,6 +11,7 @@ enum WindowKind: Equatable {
     case web(url: String, isPortrait: Bool = false)
     case gallery
     case localMedia(assetId: String, isVideo: Bool, aspect: CGFloat)
+    case pcStream(host: String, port: UInt16, token: String)
 }
 
 final class SpatialWindowModel: Identifiable, ObservableObject {
@@ -110,6 +111,16 @@ final class AppState: ObservableObject {
             kind: .localMedia(assetId: asset.localIdentifier, isVideo: isVideo, aspect: aspect),
             title: isVideo ? "Video" : "Photo"
         )
+        windows.append(model)
+        activeWindowId = model.id
+        showSettings = false
+        settingsChangedTrigger.send()
+    }
+
+    /// One PC window at a time: a new scan replaces the old stream.
+    func openPCStream(host: String, port: UInt16, token: String) {
+        windows.removeAll { if case .pcStream = $0.kind { return true }; return false }
+        let model = SpatialWindowModel(isPrimary: false, kind: .pcStream(host: host, port: port, token: token), title: "PC")
         windows.append(model)
         activeWindowId = model.id
         showSettings = false

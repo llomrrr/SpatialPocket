@@ -5,8 +5,8 @@ options:
     iOS: "16.0"
 settings:
   base:
-    MARKETING_VERSION: "2.4.6"
-    CURRENT_PROJECT_VERSION: "23"
+    MARKETING_VERSION: "2.4.7"
+    CURRENT_PROJECT_VERSION: "24"
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -23,6 +23,11 @@ targets:
     platform: iOS
     sources:
       - SpatialPocket
+    # Base plist for keys Xcode has no INFOPLIST_KEY_ build setting for; generated keys still merge in.
+    info:
+      path: Info.plist
+      properties:
+        NSLocalNetworkUsageDescription: "SpatialPocket connects to SpatialPocketPC on your Wi-Fi to show your PC screen."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alaa.spatialpocket

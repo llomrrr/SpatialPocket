@@ -10,6 +10,7 @@ import Combine
 import Photos
 import ReplayKit
 import CoreImage
+import Vision
 
 // MARK: - 4-Corner Homography Solver (True 3D perspective CATransform3D)
 enum HomographySolver {
@@ -278,7 +279,8 @@ final class PrimarySettingsPanelView: UIView {
         [makePillButton(title: "YouTube", actionId: "youtube"),
          makePillButton(title: "Instagram", actionId: "instagram"),
          makePillButton(title: "Gallery", actionId: "gallery"),
-         makePillButton(title: "Web", actionId: "web")].forEach { row1.addArrangedSubview($0) }
+         makePillButton(title: "Web", actionId: "web"),
+         makePillButton(title: "PC Share", actionId: "pc_share")].forEach { row1.addArrangedSubview($0) }
         stack.addArrangedSubview(row1)
 
         let row2 = UIStackView()
@@ -474,6 +476,7 @@ final class SpatialWindowNode {
     var imageView: UIImageView?
     var player: AVPlayer?
     var playerLayer: AVPlayerLayer?
+    var pcView: PCStreamView?
     var settingsPanel: PrimarySettingsPanelView?
     var keyboardView: GlassKeyboardView?
 
@@ -534,6 +537,17 @@ struct SpatialAREngineView: UIViewRepresentable {
         private var isCapturingVR = false
         private var isRenderingFrame = false
         private var lastFrameTime: TimeInterval = 0
+
+        // PC Share QR scan (main thread only, except the Vision request itself)
+        private var isScanningQR = false
+        private var arPaused = false
+        private var qrBusy = false
+        private var qrFrameCount = 0
+        private var envBeforeScan: ViewEnvironmentMode?
+        private let qrQueue = DispatchQueue(label: "sp.qr")
+        private let scanOverlay = UIView()
+        private let scanBox = UIView()
+        private let scanLabel = UILabel()
 
         private let headTracker = HeadRotationTracker()
         private var displayLink: CADisplayLink?
@@ -675,6 +689,22 @@ struct SpatialAREngineView: UIViewRepresentable {
             vrLensOverlay.isHidden = true
             host.addSubview(vrLensOverlay)
 
+            scanOverlay.isHidden = true
+            scanOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.25)
+            scanBox.layer.borderColor = UIColor.white.cgColor
+            scanBox.layer.borderWidth = 3
+            scanBox.layer.cornerRadius = 28
+            scanBox.isUserInteractionEnabled = false
+            scanOverlay.addSubview(scanBox)
+            scanLabel.text = "Point at the QR code on your PC\nTap or press ○ to cancel"
+            scanLabel.numberOfLines = 2
+            scanLabel.textAlignment = .center
+            scanLabel.textColor = .white
+            scanLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+            scanOverlay.addSubview(scanLabel)
+            scanOverlay.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(cancelPCScan)))
+            leftEye.addSubview(scanOverlay)
+
             cursorDot.frame = CGRect(x: 0, y: 0, width: 16, height: 16)
             cursorDot.backgroundColor = UIColor.white.withAlphaComponent(0.95)
             cursorDot.layer.cornerRadius = 8
@@ -780,6 +810,11 @@ struct SpatialAREngineView: UIViewRepresentable {
 
             leftDimView.frame = leftEye.bounds
             leftStage.frame = leftEye.bounds
+            scanOverlay.frame = leftEye.bounds
+            let boxSide = min(leftEye.bounds.width, leftEye.bounds.height) * 0.5
+            scanBox.frame = CGRect(x: (leftEye.bounds.width - boxSide) * 0.5, y: (leftEye.bounds.height - boxSide) * 0.5 - 20,
+                                   width: boxSide, height: boxSide)
+            scanLabel.frame = CGRect(x: 0, y: scanBox.frame.maxY + 14, width: leftEye.bounds.width, height: 48)
 
             let glowW = leftEye.bounds.width * 0.85
             let glowH: CGFloat = vr ? 130 : 210
@@ -796,7 +831,7 @@ struct SpatialAREngineView: UIViewRepresentable {
 
             let isBlack = (appState.envMode == .black)
             if isBlack {
-                arView.session.pause()
+                if !arPaused { arView.session.pause(); arPaused = true }
                 headTracker.start()
                 arView.isHidden = true
                 leftGlowFloor.alpha = 1
@@ -804,7 +839,13 @@ struct SpatialAREngineView: UIViewRepresentable {
                 headTracker.stop()
                 arView.isHidden = false
                 leftGlowFloor.alpha = 0
-                if arView.session.configuration == nil { startAR() }
+                // pause() keeps the configuration, so a nil check alone never resumes the camera after Black mode.
+                if arPaused, let cfg = arView.session.configuration {
+                    arPaused = false
+                    arView.session.run(cfg)
+                } else if arView.session.configuration == nil {
+                    startAR()
+                }
             }
 
             leftDimView.alpha = isBlack ? 0 : CGFloat(appState.cameraDim)
@@ -812,6 +853,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             let currentIds = Set(appState.windows.map { $0.id })
             for (id, node) in nodes where !currentIds.contains(id) {
                 node.player?.pause()
+                node.pcView?.stop()
                 if let anc = node.anchor { arView.session.remove(anchor: anc) }
                 node.rootView.removeFromSuperview()
                 nodes.removeValue(forKey: id)
@@ -840,7 +882,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                 node.baseWidth = isPortrait ? 500 : 960
                 node.screenHeight = isPortrait ? 888 : 540
                 node.physicalWidth = isPortrait ? 0.72 : 1.45
-            case .gallery:
+            case .gallery, .pcStream:
                 node.baseWidth = 960
                 node.screenHeight = 540
                 node.physicalWidth = 1.45
@@ -962,6 +1004,11 @@ struct SpatialAREngineView: UIViewRepresentable {
                 host.view.backgroundColor = .clear
                 node.galleryHost = host
                 node.screenWrap.addSubview(host.view)
+
+            case .pcStream(let host, let port, let token):
+                let v = PCStreamView(frame: node.screenWrap.bounds, host: host, port: port, token: token)
+                node.pcView = v
+                node.screenWrap.addSubview(v)
 
             case .localMedia(let assetId, let isVideo, _):
                 let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil)
@@ -1113,6 +1160,68 @@ struct SpatialAREngineView: UIViewRepresentable {
             }
         }
 
+        // MARK: - PC Share QR scan
+        private func startPCScan() {
+            appState.showSettings = false
+            if appState.envMode == .black {
+                envBeforeScan = .black
+                appState.envMode = .ar // camera must run to see the QR
+            }
+            syncFromState()
+            isScanningQR = true
+            leftStage.isHidden = true
+            scanOverlay.isHidden = false
+        }
+
+        @objc private func cancelPCScan() {
+            guard isScanningQR else { return }
+            isScanningQR = false
+            leftStage.isHidden = false
+            scanOverlay.isHidden = true
+            if let env = envBeforeScan {
+                envBeforeScan = nil
+                appState.envMode = env
+                syncFromState()
+            }
+        }
+
+        /// Accepts only sppc://<host>:<port>?k=<alnum token> from SpatialPocketPC; any other QR is ignored.
+        private func handleScannedQR(_ payload: String) -> Bool {
+            guard let c = URLComponents(string: payload), c.scheme == "sppc",
+                  let host = c.host, !host.isEmpty,
+                  let port = c.port, (1...65535).contains(port),
+                  let token = c.queryItems?.first(where: { $0.name == "k" })?.value,
+                  (1...63).contains(token.count),
+                  token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
+            else { return false }
+            cancelPCScan()
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            appState.openPCStream(host: host, port: UInt16(port), token: token)
+            return true
+        }
+
+        func session(_ session: ARSession, didUpdate frame: ARFrame) {
+            guard isScanningQR, !qrBusy else { return }
+            qrFrameCount &+= 1
+            guard qrFrameCount % 6 == 0 else { return } // ~10 scans/s is plenty
+            qrBusy = true
+            let pixels = frame.capturedImage // keep the buffer only, never the ARFrame
+            qrQueue.async { [weak self] in
+                let req = VNDetectBarcodesRequest()
+                req.symbologies = [.qr]
+                try? VNImageRequestHandler(cvPixelBuffer: pixels, options: [:]).perform([req])
+                let payloads = (req.results ?? []).compactMap { $0.payloadStringValue }
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.qrBusy = false
+                    guard self.isScanningQR else { return }
+                    for p in payloads {
+                        if self.handleScannedQR(p) { break }
+                    }
+                }
+            }
+        }
+
         private func toggleSettings() {
             appState.showSettings.toggle()
             if let p = nodes.values.first(where: { $0.model.isPrimary }) {
@@ -1159,6 +1268,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             case "instagram": appState.openInstagram()
             case "gallery": appState.openGallery()
             case "web": appState.openDuckDuckGo()
+            case "pc_share": startPCScan()
             case "toggle_env":
                 appState.envMode = (appState.envMode == .ar) ? .black : .ar
                 syncFromState()
@@ -1258,7 +1368,8 @@ struct SpatialAREngineView: UIViewRepresentable {
                     recenterAll()
                 } else if pad.buttonB.isPressed {
                     lastButtonTime = now
-                    if appState.showSettings { appState.showSettings = false; syncFromState() }
+                    if isScanningQR { cancelPCScan() }
+                    else if appState.showSettings { appState.showSettings = false; syncFromState() }
                     else if appState.keyboardVisible { appState.keyboardVisible = false; syncFromState() }
                     else { active.webView?.goBack() }
                 } else if pad.buttonA.isPressed {
