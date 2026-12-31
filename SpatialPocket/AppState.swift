@@ -4,7 +4,6 @@ import UIKit
 enum EnvironmentMode: String, CaseIterable, Identifiable {
     case ar = "AR"
     case black = "Black"
-    case cinema = "Cinema"
     var id: String { rawValue }
 }
 
@@ -38,7 +37,6 @@ final class AppState: ObservableObject {
     @Published var vrLensCurve: Double = 0.35
     @Published var vrRecenterTrigger: Int = 0
     @Published var recenterTrigger: Int = 0
-    @Published var cinemaReloadToken: Int = 0
 
     @Published var showQuickMenu: Bool = false
     @Published var showAddressBar: Bool = false
@@ -49,9 +47,6 @@ final class AppState: ObservableObject {
     @Published var reloadTrigger: Int = 0
 
     let maxWindows = 4
-    static var cinemaCustomURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("cinema_360.jpg")
-    }
 
     init() {
         let initial = SpatialWindowItem(title: "YouTube", urlString: "https://www.youtube.com", kind: .youtube)
@@ -60,18 +55,6 @@ final class AppState: ObservableObject {
     }
 
     var activeWindow: SpatialWindowItem? { windows.first(where: { $0.id == activeWindowID }) ?? windows.first }
-    var hasCustomCinemaImage: Bool { FileManager.default.fileExists(atPath: Self.cinemaCustomURL.path) }
-
-    func saveCinemaImageData(_ data: Data) {
-        try? data.write(to: Self.cinemaCustomURL, options: .atomic)
-        cinemaReloadToken &+= 1
-        environmentMode = .cinema
-    }
-
-    func resetCinemaImage() {
-        try? FileManager.default.removeItem(at: Self.cinemaCustomURL)
-        cinemaReloadToken &+= 1
-    }
 
     func normalizedURLString(from raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)

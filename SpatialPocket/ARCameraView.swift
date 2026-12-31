@@ -2,7 +2,6 @@ import SwiftUI
 import UIKit
 import ARKit
 import RealityKit
-import SceneKit
 import CoreMotion
 import WebKit
 import QuartzCore
@@ -22,18 +21,25 @@ final class HeadRotationTracker {
     private var refLook: simd_float3?
     private(set) var yawOffset: Float = 0
     private(set) var pitchOffset: Float = 0
+
     func start() {
         guard !manager.isDeviceMotionActive, manager.isDeviceMotionAvailable else { return }
-        manager.deviceMotionUpdateInterval = 1.0 / 30.0
+        manager.deviceMotionUpdateInterval = 1.0 / 60.0
         manager.startDeviceMotionUpdates(using: .xArbitraryZVertical)
     }
-    func stop() { manager.stopDeviceMotionUpdates(); refLook = nil; yawOffset = 0; pitchOffset = 0 }
+
+    func stop() {
+        manager.stopDeviceMotionUpdates()
+        refLook = nil; yawOffset = 0; pitchOffset = 0
+    }
+
     func recenter() {
         if let m = manager.deviceMotion?.attitude.rotationMatrix {
             refLook = simd_float3(Float(-m.m31), Float(-m.m32), Float(-m.m33))
         } else { refLook = nil }
         yawOffset = 0; pitchOffset = 0
     }
+
     func update() {
         guard let m = manager.deviceMotion?.attitude.rotationMatrix else { return }
         let cur = simd_normalize(simd_float3(Float(-m.m31), Float(-m.m32), Float(-m.m33)))
@@ -47,92 +53,14 @@ final class HeadRotationTracker {
     }
 }
 
-@MainActor enum Cinema360Builder {
-    static func loadEnvironmentImage() -> UIImage {
-        if let d = try? Data(contentsOf: AppState.cinemaCustomURL), let i = UIImage(data: d) { return i }
-        let w: CGFloat = 1024, h: CGFloat = 512
-        return UIGraphicsImageRenderer(size: CGSize(width: w, height: h)).image { ctx in
-            let cg = ctx.cgContext
-            let sky = [UIColor(red: 0.05, green: 0.34, blue: 0.68, alpha: 1).cgColor,
-                       UIColor(red: 0.14, green: 0.54, blue: 0.86, alpha: 1).cgColor,
-                       UIColor(red: 0.58, green: 0.80, blue: 0.94, alpha: 1).cgColor] as CFArray
-            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: sky, locations: [0, 0.65, 1]) {
-                cg.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: h * 0.54), options: [])
-            }
-            let sun = [UIColor(white: 1, alpha: 0.95).cgColor,
-                       UIColor(red: 1, green: 0.95, blue: 0.82, alpha: 0.45).cgColor,
-                       UIColor(white: 1, alpha: 0).cgColor] as CFArray
-            if let sg = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: sun, locations: [0, 0.25, 1]) {
-                let c = CGPoint(x: w * 0.72, y: h * 0.22)
-                cg.drawRadialGradient(sg, startCenter: c, startRadius: 4, endCenter: c, endRadius: 110, options: [])
-            }
-            let gnd = [UIColor(red: 0.58, green: 0.43, blue: 0.31, alpha: 1).cgColor,
-                       UIColor(red: 0.45, green: 0.33, blue: 0.23, alpha: 1).cgColor,
-                       UIColor(red: 0.29, green: 0.22, blue: 0.16, alpha: 1).cgColor] as CFArray
-            if let gg = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: gnd, locations: [0, 0.45, 1]) {
-                cg.drawLinearGradient(gg, start: CGPoint(x: 0, y: h * 0.5), end: CGPoint(x: 0, y: h), options: [])
-            }
-            let p = UIBezierPath()
-            p.move(to: CGPoint(x: 0, y: h * 0.52))
-            for (px, py) in [(0.06,0.44),(0.14,0.47),(0.22,0.42),(0.30,0.41),(0.42,0.48),(0.52,0.41),(0.68,0.43),(0.82,0.39),(0.92,0.42),(1.0,0.52)] {
-                p.addLine(to: CGPoint(x: CGFloat(w)*px, y: CGFloat(h)*py))
-            }
-            p.addLine(to: CGPoint(x: w, y: h*0.55)); p.addLine(to: CGPoint(x: 0, y: h*0.55)); p.close()
-            UIColor(red: 0.52, green: 0.32, blue: 0.22, alpha: 1).setFill(); p.fill()
-            for (x,y,pw,ph) in [(0.14,0.39,0.08,0.16),(0.38,0.36,0.055,0.19),(0.61,0.41,0.075,0.15),(0.86,0.37,0.08,0.18)] {
-                let r = CGRect(x: CGFloat(w)*x, y: CGFloat(h)*y, width: CGFloat(w)*pw, height: CGFloat(h)*ph)
-                UIColor(red: 0.46, green: 0.27, blue: 0.18, alpha: 1).setFill()
-                UIBezierPath(roundedRect: r, cornerRadius: 8).fill()
-            }
-            UIColor(white: 0.94, alpha: 0.88).setFill()
-            for sp in [CGRect(x:40,y:310,width:220,height:34),CGRect(x:290,y:345,width:170,height:28),
-                       CGRect(x:520,y:300,width:260,height:42),CGRect(x:780,y:335,width:200,height:30),
-                       CGRect(x:120,y:400,width:310,height:48),CGRect(x:580,y:390,width:290,height:42)] {
-                UIBezierPath(ovalIn: sp).fill()
-            }
-        }
-    }
-}
-
-final class BlackFloorView: UIView {
-    private let gridLayer = CAShapeLayer()
-    private let glowLayer = CAGradientLayer()
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .black; isUserInteractionEnabled = false
-        glowLayer.type = .radial
-        glowLayer.colors = [UIColor(white: 1, alpha: 0.24).cgColor, UIColor(white: 1, alpha: 0.06).cgColor, UIColor.clear.cgColor]
-        glowLayer.startPoint = CGPoint(x: 0.5, y: 0.5); glowLayer.endPoint = CGPoint(x: 1, y: 1)
-        layer.addSublayer(glowLayer)
-        gridLayer.strokeColor = UIColor(white: 1, alpha: 0.14).cgColor
-        gridLayer.fillColor = UIColor.clear.cgColor; gridLayer.lineWidth = 1.0
-        layer.addSublayer(gridLayer)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let w = bounds.width, h = bounds.height, hy = h * 0.58
-        glowLayer.frame = CGRect(x: w * 0.12, y: hy - 40, width: w * 0.76, height: h * 0.36)
-        let path = UIBezierPath()
-        for i in 0...8 {
-            let y = hy + pow(CGFloat(i)/8.0, 1.7) * (h - hy)
-            path.move(to: CGPoint(x: 0, y: y)); path.addLine(to: CGPoint(x: w, y: y))
-        }
-        let cx = w * 0.5
-        for j in -5...5 {
-            path.move(to: CGPoint(x: cx + CGFloat(j)*18, y: hy))
-            path.addLine(to: CGPoint(x: cx + CGFloat(j)*(w/8.0)*1.4, y: h))
-        }
-        gridLayer.path = path.cgPath
-    }
-}
-
 final class CornerArcResizeHandle: UIView {
     private let arc = CAShapeLayer()
     override init(frame: CGRect) {
         super.init(frame: frame); backgroundColor = .clear
-        arc.fillColor = UIColor.clear.cgColor; arc.strokeColor = UIColor(white: 1, alpha: 0.72).cgColor
-        arc.lineWidth = 4.0; arc.lineCap = .round; layer.addSublayer(arc)
+        arc.fillColor = UIColor.clear.cgColor
+        arc.strokeColor = UIColor(white: 1, alpha: 0.72).cgColor
+        arc.lineWidth = 4.0; arc.lineCap = .round
+        layer.addSublayer(arc)
         addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hov(_:))))
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -152,17 +80,19 @@ final class FloatingDragPill: UIView {
     private let bar = UIView()
     override init(frame: CGRect) {
         super.init(frame: frame); backgroundColor = .clear
-        bar.backgroundColor = UIColor(white: 1, alpha: 0.85); bar.layer.cornerRadius = 2.5
-        bar.isUserInteractionEnabled = false; addSubview(bar)
+        bar.backgroundColor = UIColor(white: 1, alpha: 0.86)
+        bar.layer.cornerRadius = 2.5
+        bar.isUserInteractionEnabled = false
+        addSubview(bar)
         addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hov(_:))))
     }
     required init?(coder: NSCoder) { fatalError() }
     override func layoutSubviews() {
         super.layoutSubviews()
-        bar.frame = CGRect(x: (bounds.width - 110)*0.5, y: (bounds.height - 5)*0.5, width: 110, height: 5)
+        bar.frame = CGRect(x: (bounds.width - 118)*0.5, y: (bounds.height - 5)*0.5, width: 118, height: 5)
     }
     func setState(highlighted: Bool, wallSnapped: Bool) {
-        bar.backgroundColor = wallSnapped ? .systemCyan : (highlighted ? .white : UIColor(white: 1, alpha: 0.85))
+        bar.backgroundColor = wallSnapped ? .systemCyan : (highlighted ? .white : UIColor(white: 1, alpha: 0.86))
     }
     @objc private func hov(_ g: UIHoverGestureRecognizer) {
         setState(highlighted: g.state == .began || g.state == .changed, wallSnapped: false)
@@ -195,9 +125,9 @@ func computeHomography(from src: [CGPoint], to dst: [CGPoint]) -> CATransform3D?
 
 final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     let id: UUID
-    let baseWidth: CGFloat = 1024
-    let screenHeight: CGFloat = 576
-    let barSpaceBelow: CGFloat = 42
+    let baseWidth: CGFloat = 960
+    let screenHeight: CGFloat = 540
+    let barSpaceBelow: CGFloat = 46
     var baseHeight: CGFloat { screenHeight + barSpaceBelow }
 
     var physicalWidth: Float = 1.15
@@ -211,20 +141,23 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     var isWallSnapped: Bool = false
     var virtualYawOffset: Float = 0
     var virtualPitchOffset: Float = 0
-    var virtualDistance: Float = 2.0
 
     let rootView = UIView()
+    let ambientShadow = UIView()
     let container = UIView()
+    let specularBorder = CAGradientLayer()
+    let specularMask = CAShapeLayer()
     let webView: WKWebView
     let dragPill = FloatingDragPill()
     let closeButton = UIButton(type: .system)
     let resizeHandle = CornerArcResizeHandle()
 
+    var onSelect: ((UUID) -> Void)?
     var onClose: ((UUID) -> Void)?
     var onMetaUpdate: ((UUID, Bool, Bool, Bool, String?) -> Void)?
 
-    // Fixed YouTube + HTML5 Fullscreen shim (CSS + native expand + button intercept)
-    private static let fullscreenShim = """
+    // Forces ALL videos inline inside the floating window (never hijacks iOS native fullscreen)
+    private static let inlineFullscreenShim = """
     (function(){
       if (window.__spFS) return; window.__spFS = true;
       const css = `
@@ -238,25 +171,40 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         const s = document.createElement('style'); s.id = 'sp-fs-style'; s.textContent = css;
         (document.head || document.documentElement).appendChild(s);
       }
-      injectCSS();
-      document.addEventListener('DOMContentLoaded', injectCSS);
+      function forceInline(v){
+        if (!v || !v.setAttribute) return;
+        v.setAttribute('playsinline', '');
+        v.setAttribute('webkit-playsinline', '');
+        v.playsInline = true;
+        v.webkitEnterFullscreen = function(){ setFS(true); };
+        v.webkitEnterFullScreen = function(){ setFS(true); };
+      }
+      function scanVideos(){ document.querySelectorAll('video').forEach(forceInline); }
       function post(m){ try{ window.webkit.messageHandlers.spatialFullscreen.postMessage(m); }catch(e){} }
       function setFS(on){
-        injectCSS();
+        injectCSS(); scanVideos();
         document.documentElement.classList.toggle('sp-fs', on);
         window.dispatchEvent(new Event('resize'));
         post(on ? 'enter' : 'exit');
       }
       function toggleFS(){ setFS(!document.documentElement.classList.contains('sp-fs')); }
+
+      injectCSS(); scanVideos();
+      document.addEventListener('DOMContentLoaded', () => { injectCSS(); scanVideos(); });
+      new MutationObserver(scanVideos).observe(document.documentElement, { childList: true, subtree: true });
+
       Object.defineProperty(document,'fullscreenEnabled',{get:()=>true, configurable:true});
       Object.defineProperty(document,'webkitFullscreenEnabled',{get:()=>true, configurable:true});
       Object.defineProperty(document,'fullscreenElement',{get:()=>document.documentElement.classList.contains('sp-fs')?document.documentElement:null, configurable:true});
       Element.prototype.requestFullscreen = function(){ setFS(true); return Promise.resolve(); };
       Element.prototype.webkitRequestFullscreen = function(){ setFS(true); };
-      HTMLVideoElement.prototype.webkitEnterFullscreen = function(){ setFS(true); };
-      HTMLVideoElement.prototype.webkitEnterFullScreen = function(){ setFS(true); };
+      if (typeof HTMLVideoElement !== 'undefined') {
+        HTMLVideoElement.prototype.webkitEnterFullscreen = function(){ setFS(true); };
+        HTMLVideoElement.prototype.webkitEnterFullScreen = function(){ setFS(true); };
+      }
       document.exitFullscreen = function(){ setFS(false); return Promise.resolve(); };
       document.webkitExitFullscreen = function(){ setFS(false); };
+
       document.addEventListener('click', function(e){
         const btn = e.target && e.target.closest && e.target.closest('.ytp-fullscreen-button, [aria-label*="Full screen" i], [title*="Full screen" i], [aria-label*="Exit full screen" i]');
         if (btn) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); toggleFS(); }
@@ -269,12 +217,13 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
-        cfg.preferences.isElementFullscreenEnabled = true
+        // FALSE so iOS never hijacks playback into native fullscreen AVPlayer!
+        cfg.preferences.isElementFullscreenEnabled = false
         let ucc = WKUserContentController()
-        ucc.addUserScript(WKUserScript(source: Self.fullscreenShim, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        ucc.addUserScript(WKUserScript(source: Self.inlineFullscreenShim, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         cfg.userContentController = ucc
 
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 576), configuration: cfg)
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 960, height: 540), configuration: cfg)
         wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.isOpaque = true; wv.backgroundColor = .black
@@ -288,53 +237,80 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
 
         let sc = UIScreen.main.scale
         rootView.frame = CGRect(x: 0, y: 0, width: baseWidth, height: baseHeight)
-        rootView.layer.anchorPoint = .zero; rootView.backgroundColor = .clear
-        rootView.clipsToBounds = false; rootView.isHidden = true; rootView.layer.contentsScale = sc
+        rootView.layer.anchorPoint = .zero
+        rootView.backgroundColor = .clear
+        rootView.clipsToBounds = false
+        rootView.isHidden = true
+        rootView.layer.contentsScale = sc
+
+        // Layered visionOS shadow (ambient wide shadow + tighter contact shadow)
+        ambientShadow.frame = CGRect(x: 0, y: 0, width: baseWidth, height: screenHeight)
+        ambientShadow.backgroundColor = .clear
+        ambientShadow.isUserInteractionEnabled = false
+        ambientShadow.layer.shadowColor = UIColor.black.cgColor
+        ambientShadow.layer.shadowOpacity = 0.42
+        ambientShadow.layer.shadowRadius = 46
+        ambientShadow.layer.shadowOffset = CGSize(width: 0, height: 24)
+        ambientShadow.layer.shadowPath = UIBezierPath(roundedRect: ambientShadow.bounds, cornerRadius: 30).cgPath
+
         rootView.layer.shadowColor = UIColor.black.cgColor
-        rootView.layer.shadowOpacity = 0.55; rootView.layer.shadowRadius = 28
-        rootView.layer.shadowOffset = CGSize(width: 0, height: 14)
+        rootView.layer.shadowOpacity = 0.50
+        rootView.layer.shadowRadius = 18
+        rootView.layer.shadowOffset = CGSize(width: 0, height: 8)
 
         container.frame = CGRect(x: 0, y: 0, width: baseWidth, height: screenHeight)
-        container.layer.cornerRadius = 28; container.clipsToBounds = true
+        container.layer.cornerRadius = 30
+        container.clipsToBounds = true
         container.backgroundColor = .black
-        container.layer.borderWidth = 0.8
-        container.layer.borderColor = UIColor(white: 1, alpha: 0.16).cgColor
         container.layer.contentsScale = sc
+
+        // visionOS specular rim gradient (brighter top, softer bottom)
+        specularBorder.frame = container.bounds
+        specularBorder.colors = [
+            UIColor(white: 1, alpha: 0.42).cgColor,
+            UIColor(white: 1, alpha: 0.14).cgColor,
+            UIColor(white: 1, alpha: 0.06).cgColor
+        ]
+        specularBorder.startPoint = CGPoint(x: 0.5, y: 0)
+        specularBorder.endPoint = CGPoint(x: 0.5, y: 1)
+        specularMask.path = UIBezierPath(roundedRect: container.bounds.insetBy(dx: 0.75, dy: 0.75), cornerRadius: 29.25).cgPath
+        specularMask.fillColor = UIColor.clear.cgColor
+        specularMask.strokeColor = UIColor.white.cgColor
+        specularMask.lineWidth = 1.5
+        specularBorder.mask = specularMask
 
         webView.frame = container.bounds
         container.addSubview(webView)
         resizeHandle.frame = CGRect(x: baseWidth - 78, y: screenHeight - 78, width: 78, height: 78)
         container.addSubview(resizeHandle)
+        container.layer.addSublayer(specularBorder)
 
-        dragPill.frame = CGRect(x: (baseWidth - 180)*0.5, y: screenHeight + 4, width: 180, height: 34)
-        closeButton.frame = CGRect(x: dragPill.frame.minX - 46, y: screenHeight + 5, width: 32, height: 32)
-        closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+        // VisionOS bottom window bar (close x + grabber pill, generous touch targets)
+        dragPill.frame = CGRect(x: (baseWidth - 190)*0.5, y: screenHeight + 6, width: 190, height: 36)
+        closeButton.frame = CGRect(x: dragPill.frame.minX - 52, y: screenHeight + 6, width: 36, height: 36)
+        closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)), for: .normal)
         closeButton.tintColor = .white
-        closeButton.backgroundColor = UIColor(white: 0.14, alpha: 0.78)
-        closeButton.layer.cornerRadius = 16
-        closeButton.layer.borderWidth = 0.6
-        closeButton.layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
+        closeButton.backgroundColor = UIColor(white: 0.16, alpha: 0.72)
+        closeButton.layer.cornerRadius = 18
+        closeButton.layer.borderWidth = 0.7
+        closeButton.layer.borderColor = UIColor(white: 1, alpha: 0.28).cgColor
         closeButton.addTarget(self, action: #selector(handleClose), for: .touchUpInside)
 
-        rootView.addSubview(container); rootView.addSubview(dragPill); rootView.addSubview(closeButton)
+        rootView.addSubview(ambientShadow)
+        rootView.addSubview(container)
+        rootView.addSubview(dragPill)
+        rootView.addSubview(closeButton)
+
         loadIfNeeded(item: item)
     }
 
     deinit { webView.configuration.userContentController.removeScriptMessageHandler(forName: "spatialFullscreen") }
 
-    func updateShadowForMode(_ mode: EnvironmentMode, wallSnapped: Bool) {
-        if mode == .black {
-            rootView.layer.shadowColor = UIColor.white.cgColor
-            rootView.layer.shadowOpacity = 0.34; rootView.layer.shadowRadius = 40
-            rootView.layer.shadowOffset = CGSize(width: 0, height: 8)
-            container.layer.borderColor = UIColor(white: 1, alpha: 0.28).cgColor
-        } else {
-            rootView.layer.shadowColor = UIColor.black.cgColor
-            rootView.layer.shadowOpacity = wallSnapped ? 0.65 : 0.55
-            rootView.layer.shadowRadius = wallSnapped ? 18 : 28
-            rootView.layer.shadowOffset = CGSize(width: 0, height: wallSnapped ? 6 : 14)
-            container.layer.borderColor = UIColor(white: 1, alpha: 0.15).cgColor
-        }
+    func setActive(_ isActive: Bool, wallSnapped: Bool) {
+        specularBorder.opacity = isActive ? 1.0 : 0.45
+        container.alpha = isActive ? 1.0 : 0.88
+        rootView.layer.shadowOpacity = wallSnapped ? 0.62 : 0.48
+        rootView.layer.shadowRadius = wallSnapped ? 14 : 18
     }
 
     func loadIfNeeded(item: SpatialWindowItem) {
@@ -383,10 +359,6 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
 
 final class SpatialAREngineView: UIView, ARSessionDelegate {
     private let arView = ARView(frame: .zero)
-    private let blackFloor = BlackFloorView()
-    private let cinemaView = SCNView()
-    private let cinemaCameraNode = SCNNode()
-    private let cinemaSphereNode = SCNNode()
     private let leftStage = UIView()
     private let rightMirrorView = UIImageView()
     private let leftVignette = CAShapeLayer()
@@ -396,7 +368,6 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
     private var nodes: [UUID: SpatialWindowNode] = [:]
     private var activeNodeID: UUID?
     private var lastMode: EnvironmentMode = .ar
-    private var lastCinemaToken: Int = -1
     private var lastRecenter = 0, lastVRRecenter = 0, lastBack = 0, lastForward = 0, lastReload = 0
     private var arRunning = false
     private var dragNodeID: UUID?
@@ -415,16 +386,13 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         addSubview(leftStage)
 
         arView.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableCameraGrain, .disableHDR, .disableFaceMesh, .disablePersonOcclusion]
-        // Camera FPS comes from ARWorldTrackingConfiguration.videoFormat (60fps max)
         arView.session.delegate = self
         leftStage.addSubview(arView)
-        leftStage.addSubview(blackFloor); blackFloor.isHidden = true
 
-        setupCinemaScene()
-        leftStage.addSubview(cinemaView); cinemaView.isHidden = true
-
-        rightMirrorView.backgroundColor = .black; rightMirrorView.contentMode = .scaleToFill
-        rightMirrorView.isHidden = true; rightMirrorView.isUserInteractionEnabled = false
+        rightMirrorView.backgroundColor = .black
+        rightMirrorView.contentMode = .scaleToFill
+        rightMirrorView.isHidden = true
+        rightMirrorView.isUserInteractionEnabled = false
         addSubview(rightMirrorView)
 
         [leftVignette, rightVignette].forEach {
@@ -432,33 +400,14 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
             layer.addSublayer($0)
         }
 
-        // Screen/window homography updates locked to 30 fps for max battery life
         let dl = CADisplayLink(target: self, selector: #selector(tick))
-        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 30, preferred: 30)
+        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         dl.add(to: .main, forMode: .common)
         displayLink = dl
     }
 
     required init?(coder: NSCoder) { fatalError() }
     deinit { displayLink?.invalidate(); arView.session.pause(); headTracker.stop() }
-
-    private func setupCinemaScene() {
-        let scene = SCNScene()
-        let sphere = SCNSphere(radius: 18); sphere.segmentCount = 48
-        let mat = SCNMaterial()
-        mat.diffuse.contents = Cinema360Builder.loadEnvironmentImage()
-        mat.isDoubleSided = true; mat.lightingModel = .constant
-        sphere.firstMaterial = mat
-        cinemaSphereNode.geometry = sphere
-        cinemaSphereNode.scale = SCNVector3(-1, 1, 1)
-        scene.rootNode.addChildNode(cinemaSphereNode)
-        let cam = SCNCamera(); cam.fieldOfView = 72
-        cinemaCameraNode.camera = cam; cinemaCameraNode.position = SCNVector3Zero
-        scene.rootNode.addChildNode(cinemaCameraNode)
-        cinemaView.scene = scene; cinemaView.pointOfView = cinemaCameraNode
-        cinemaView.preferredFramesPerSecond = 30
-        cinemaView.backgroundColor = .black; cinemaView.isUserInteractionEnabled = false
-    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -476,8 +425,6 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
             leftVignette.isHidden = true; rightVignette.isHidden = true
         }
         arView.frame = leftStage.bounds
-        blackFloor.frame = leftStage.bounds
-        cinemaView.frame = leftStage.bounds
     }
 
     private func updateVignette(_ layer: CAShapeLayer, in rect: CGRect) {
@@ -495,17 +442,11 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         isVRMode = state.isVRMode; vrIPD = state.vrIPD; vrZoom = state.vrZoom; vrLensCurve = state.vrLensCurve
         if vrChanged { setNeedsLayout() }
 
-        if lastCinemaToken != state.cinemaReloadToken {
-            lastCinemaToken = state.cinemaReloadToken
-            cinemaSphereNode.geometry?.firstMaterial?.diffuse.contents = Cinema360Builder.loadEnvironmentImage()
-        }
-
-        if lastMode != state.environmentMode || !arRunning && state.environmentMode == .ar {
+        if lastMode != state.environmentMode || (!arRunning && state.environmentMode == .ar) {
             lastMode = state.environmentMode
             switchMode(state.environmentMode)
         }
 
-        // Sync windows
         let validIDs = Set(state.windows.map { $0.id })
         for (id, node) in nodes where !validIDs.contains(id) {
             if let a = node.anchor { arView.session.remove(anchor: a) }
@@ -514,10 +455,11 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         for (idx, item) in state.windows.enumerated() {
             if let existing = nodes[item.id] {
                 existing.loadIfNeeded(item: item)
-                existing.updateShadowForMode(state.environmentMode, wallSnapped: existing.isWallSnapped)
+                existing.setActive(item.id == activeNodeID, wallSnapped: existing.isWallSnapped)
             } else {
                 let n = SpatialWindowNode(item: item)
                 n.virtualYawOffset = Float(idx) * 0.55 - (idx == 0 ? 0 : 0.25)
+                n.onSelect = { [weak self] id in Task { @MainActor in self?.stateRef?.selectWindow(id: id) } }
                 n.onClose = { [weak self] id in Task { @MainActor in self?.stateRef?.closeWindow(id: id) } }
                 n.onMetaUpdate = { [weak self] id, l, b, f, t in Task { @MainActor in self?.stateRef?.updateWindowMeta(id: id, isLoading: l, canGoBack: b, canGoForward: f, title: t) } }
                 let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
@@ -526,7 +468,10 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
                 let rpan = UIPanGestureRecognizer(target: self, action: #selector(handleResize(_:)))
                 rpan.allowedScrollTypesMask = .continuous; rpan.name = item.id.uuidString
                 n.resizeHandle.addGestureRecognizer(rpan)
-                n.updateShadowForMode(state.environmentMode, wallSnapped: false)
+                let tap = UITapGestureRecognizer(target: self, action: #selector(handleSelect(_:)))
+                tap.name = item.id.uuidString; tap.cancelsTouchesInView = false
+                n.rootView.addGestureRecognizer(tap)
+                n.setActive(item.id == activeNodeID, wallSnapped: false)
                 leftStage.addSubview(n.rootView)
                 nodes[item.id] = n
                 if state.environmentMode == .ar { placeNodeInFrontOfCamera(n) }
@@ -540,18 +485,16 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
             if lastForward != state.forwardTrigger { lastForward = state.forwardTrigger; n.webView.goForward() }
             if lastReload != state.reloadTrigger { lastReload = state.reloadTrigger; n.webView.reload() }
         }
-        blackFloor.alpha = state.environmentMode == .black ? 1.0 : 0.0
     }
 
     private func switchMode(_ mode: EnvironmentMode) {
         if mode == .ar {
-            arView.isHidden = false; blackFloor.isHidden = true; cinemaView.isHidden = true
+            arView.isHidden = false
             headTracker.stop()
             let cfg = ARWorldTrackingConfiguration()
-            cfg.planeDetection = [.vertical] // Lightweight wall detection (no heavy continuous LiDAR mesh)
-            // Pick highest supported video FPS (60fps on iPhone 13 Pro Max)
-            if let best = ARWorldTrackingConfiguration.supportedVideoFormats.max(by: { $0.framesPerSecond < $1.framesPerSecond }) {
-                cfg.videoFormat = best
+            cfg.planeDetection = [.horizontal, .vertical]
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+                cfg.sceneReconstruction = .mesh
             }
             arView.session.run(cfg, options: [.resetTracking, .removeExistingAnchors])
             arRunning = true
@@ -559,8 +502,6 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         } else {
             arView.session.pause(); arRunning = false
             arView.isHidden = true
-            blackFloor.isHidden = (mode != .black)
-            cinemaView.isHidden = (mode != .cinema)
             nodes.values.forEach { $0.anchor = nil; $0.lastCorners.removeAll() }
             headTracker.start()
         }
@@ -588,10 +529,15 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
 
     func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
         for a in anchors {
-            if let n = nodes.values.first(where: { $0.anchor?.identifier == a.identifier }) {
+            if let n = nodes.values.first(where: { $0.anchor?.identifier == a.identifier }), dragNodeID != n.id {
                 n.worldTransform = a.transform
             }
         }
+    }
+
+    @objc private func handleSelect(_ g: UITapGestureRecognizer) {
+        guard let s = g.name, let id = UUID(uuidString: s) else { return }
+        Task { @MainActor in self.stateRef?.selectWindow(id: id) }
     }
 
     @objc private func handleDrag(_ g: UIPanGestureRecognizer) {
@@ -604,12 +550,14 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
                 let wallHits = arView.raycast(from: pt, allowing: .existingPlaneGeometry, alignment: .vertical)
                     + arView.raycast(from: pt, allowing: .estimatedPlane, alignment: .vertical)
                 if let hit = wallHits.first {
-                    let wt = wallMountedTransform(hit.worldTransform, camPos: SIMD3(f.camera.transform.columns.3.x, f.camera.transform.columns.3.y, f.camera.transform.columns.3.z))
-                    n.worldTransform = wt; n.isWallSnapped = true
+                    let cam = SIMD3(f.camera.transform.columns.3.x, f.camera.transform.columns.3.y, f.camera.transform.columns.3.z)
+                    n.worldTransform = wallMountedTransform(hit.worldTransform, camPos: cam)
+                    n.isWallSnapped = true
                     n.dragPill.setState(highlighted: true, wallSnapped: true)
                 } else if let ray = arView.ray(through: pt) {
                     let pos = ray.origin + simd_normalize(ray.direction) * 1.8
-                    let look = simd_normalize(SIMD3(f.camera.transform.columns.3.x, f.camera.transform.columns.3.y, f.camera.transform.columns.3.z) - pos)
+                    let cam = SIMD3(f.camera.transform.columns.3.x, f.camera.transform.columns.3.y, f.camera.transform.columns.3.z)
+                    let look = simd_normalize(cam - pos)
                     let right = simd_normalize(simd_cross(SIMD3(0,1,0), look))
                     let up = simd_cross(look, right)
                     n.worldTransform = simd_float4x4(SIMD4(right,0), SIMD4(up,0), SIMD4(look,0), SIMD4(pos,1))
@@ -621,7 +569,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
                 dragNodeID = nil; n.dragPill.setState(highlighted: false, wallSnapped: n.isWallSnapped)
                 if let old = n.anchor { arView.session.remove(anchor: old) }
                 let a = ARAnchor(transform: n.worldTransform); n.anchor = a; arView.session.add(anchor: a)
-                n.updateShadowForMode(lastMode, wallSnapped: n.isWallSnapped)
+                n.setActive(id == activeNodeID, wallSnapped: n.isWallSnapped)
             }
         } else {
             let tr = g.translation(in: leftStage)
@@ -637,16 +585,14 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         if simd_dot(normal, camPos - pos) < 0 { normal = -normal }
         let up = SIMD3<Float>(0, 1, 0)
         let right = simd_normalize(simd_cross(up, normal))
-        let offPos = pos + normal * 0.025
-        return simd_float4x4(SIMD4(right,0), SIMD4(up,0), SIMD4(normal,0), SIMD4(offPos,1))
+        return simd_float4x4(SIMD4(right,0), SIMD4(up,0), SIMD4(normal,0), SIMD4(pos + normal * 0.025, 1))
     }
 
     @objc private func handleResize(_ g: UIPanGestureRecognizer) {
         guard let idStr = g.name, let id = UUID(uuidString: idStr), let n = nodes[id] else { return }
         if g.state == .began { resizeNodeID = id; resizeStartWidth = n.physicalWidth }
         if g.state == .changed {
-            let dx = Float(g.translation(in: leftStage).x)
-            n.physicalWidth = max(0.75, min(2.4, resizeStartWidth + dx * 0.004))
+            n.physicalWidth = max(0.75, min(2.4, resizeStartWidth + Float(g.translation(in: leftStage).x) * 0.004))
             n.physicalHeight = n.physicalWidth * (9.0 / 16.0)
         }
         if g.state == .ended || g.state == .cancelled { resizeNodeID = nil }
@@ -664,14 +610,28 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
                 let extraB = n.physicalHeight * Float(n.barSpaceBelow / n.screenHeight)
                 let locals = [SIMD4<Float>(-hw, hh, 0, 1), SIMD4<Float>(hw, hh, 0, 1),
                               SIMD4<Float>(hw, -hh - extraB, 0, 1), SIMD4<Float>(-hw, -hh - extraB, 0, 1)]
-                var dst: [CGPoint] = []
-                var valid = true
+                var raw: [CGPoint] = []; var valid = true
                 for lv in locals {
-                    let wp4 = simd_mul(n.worldTransform, lv)
-                    guard let p = arView.project(SIMD3(wp4.x, wp4.y, wp4.z)), p.x.isFinite, p.y.isFinite else { valid = false; break }
-                    dst.append(p)
+                    let wp = simd_mul(n.worldTransform, lv)
+                    guard let p = arView.project(SIMD3(wp.x, wp.y, wp.z)), p.x.isFinite, p.y.isFinite else { valid = false; break }
+                    raw.append(p)
                 }
-                if valid, let mat = computeHomography(from: [
+                guard valid else { n.rootView.isHidden = true; continue }
+
+                // Hysteresis deadband + sub-pixel smoothing to eliminate jitter
+                let dst: [CGPoint]
+                if n.lastCorners.count == 4 && dragNodeID != n.id && resizeNodeID != n.id {
+                    var maxD: CGFloat = 0
+                    for i in 0..<4 { maxD = max(maxD, hypot(raw[i].x - n.lastCorners[i].x, raw[i].y - n.lastCorners[i].y)) }
+                    if maxD < 0.90 {
+                        dst = n.lastCorners
+                    } else if maxD < 2.60 {
+                        dst = zip(n.lastCorners, raw).map { CGPoint(x: $0.x * 0.72 + $1.x * 0.28, y: $0.y * 0.72 + $1.y * 0.28) }
+                    } else { dst = raw }
+                } else { dst = raw }
+                n.lastCorners = dst
+
+                if let mat = computeHomography(from: [
                     CGPoint(x:0,y:0), CGPoint(x:n.baseWidth,y:0),
                     CGPoint(x:n.baseWidth,y:n.baseHeight), CGPoint(x:0,y:n.baseHeight)], to: dst) {
                     n.rootView.isHidden = false
@@ -680,7 +640,6 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
             }
         } else {
             headTracker.update()
-            cinemaCameraNode.eulerAngles = SCNVector3(headTracker.pitchOffset, -headTracker.yawOffset, 0)
             for n in nodes.values {
                 let dx = CGFloat((n.virtualYawOffset - headTracker.yawOffset) * 520.0)
                 let dy = CGFloat((headTracker.pitchOffset - n.virtualPitchOffset) * 420.0)
