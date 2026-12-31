@@ -60,6 +60,7 @@ Process.Start(new ProcessStartInfo(png) { UseShellExecute = true });
 
 Console.WriteLine();
 Console.WriteLine($"Ready on {ip}:{Port}");
+Console.WriteLine($"Pairing link (also in the QR): {url}");
 Console.WriteLine("On the iPhone: Settings > PC Share, then point the camera at the QR window.");
 Console.WriteLine("(If Windows Firewall asks, allow Private networks.)");
 
