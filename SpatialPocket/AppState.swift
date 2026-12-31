@@ -8,7 +8,7 @@ enum EnvironmentMode: String, CaseIterable, Identifiable {
 }
 
 enum WindowKind: String, Equatable {
-    case youtube, netflix, web, photo, video
+    case youtube, netflix, instagram, web, gallery, photo, video
 }
 
 struct SpatialWindowItem: Identifiable, Equatable {
@@ -16,13 +16,16 @@ struct SpatialWindowItem: Identifiable, Equatable {
     var title: String
     var urlString: String
     var kind: WindowKind
+    var isPrimary: Bool
     var navigationToken: Int
+    var localAssetID: String?
     var isLoading: Bool = false
     var canGoBack: Bool = false
     var canGoForward: Bool = false
 
-    init(id: UUID = UUID(), title: String, urlString: String, kind: WindowKind, navigationToken: Int = 1) {
-        self.id = id; self.title = title; self.urlString = urlString; self.kind = kind; self.navigationToken = navigationToken
+    init(id: UUID = UUID(), title: String, urlString: String, kind: WindowKind, isPrimary: Bool = false, navigationToken: Int = 1, localAssetID: String? = nil) {
+        self.id = id; self.title = title; self.urlString = urlString; self.kind = kind
+        self.isPrimary = isPrimary; self.navigationToken = navigationToken; self.localAssetID = localAssetID
     }
 }
 
@@ -33,26 +36,30 @@ final class AppState: ObservableObject {
     @Published var urlInput: String = "https://www.youtube.com"
 
     @Published var environmentMode: EnvironmentMode = .ar
-    @Published var immersionDim: Double = 0.0
+    @Published var cameraDim: Double = 0.0 // Real-world AR camera brightness dimmer
+    @Published var brightness: Double = Double(UIScreen.main.brightness)
+
     @Published var isVRMode: Bool = false
     @Published var vrIPD: Double = 0.0
     @Published var vrZoom: Double = 1.0
-    @Published var vrLensCurve: Double = 0.35
+    @Published var vrLensCurve: Double = 0.42
     @Published var vrRecenterTrigger: Int = 0
     @Published var recenterTrigger: Int = 0
 
-    @Published var showQuickMenu: Bool = false
+    // Settings overlay fades INSIDE the primary window without pausing its content
+    @Published var showPrimarySettings: Bool = false
     @Published var showAddressBar: Bool = false
-    @Published var showQuickSettings: Bool = false
-    @Published var brightness: Double = Double(UIScreen.main.brightness)
+    @Published var showGlassKeyboard: Bool = false
+
     @Published var backTrigger: Int = 0
     @Published var forwardTrigger: Int = 0
     @Published var reloadTrigger: Int = 0
+    @Published var ps4Connected: Bool = false
 
     let maxWindows = 4
 
     init() {
-        let initial = SpatialWindowItem(title: "YouTube", urlString: "https://www.youtube.com", kind: .youtube)
+        let initial = SpatialWindowItem(title: "YouTube", urlString: "https://www.youtube.com", kind: .youtube, isPrimary: true)
         self.windows = [initial]
         self.activeWindowID = initial.id
     }
@@ -68,23 +75,28 @@ final class AppState: ObservableObject {
         return "https://duckduckgo.com/?q=\(enc)"
     }
 
-    func openWindow(kind: WindowKind, title: String, urlString: String) {
+    func openWindow(kind: WindowKind, title: String, urlString: String, localAssetID: String? = nil) {
         if windows.count >= maxWindows {
-            if let idx = windows.firstIndex(where: { $0.id == activeWindowID }) {
+            if let idx = windows.firstIndex(where: { !$0.isPrimary }) ?? windows.firstIndex(where: { $0.id == activeWindowID }) {
                 windows[idx].title = title; windows[idx].urlString = urlString
-                windows[idx].kind = kind; windows[idx].navigationToken &+= 1
+                windows[idx].kind = kind; windows[idx].localAssetID = localAssetID
+                windows[idx].navigationToken &+= 1
+                activeWindowID = windows[idx].id
             }
         } else {
-            let item = SpatialWindowItem(title: title, urlString: urlString, kind: kind)
+            let item = SpatialWindowItem(title: title, urlString: urlString, kind: kind, isPrimary: false, localAssetID: localAssetID)
             windows.append(item); activeWindowID = item.id
         }
-        urlInput = urlString; showQuickMenu = false
+        urlInput = urlString
+        showPrimarySettings = false
     }
 
     func openYouTube() { openWindow(kind: .youtube, title: "YouTube", urlString: "https://www.youtube.com") }
     func openNetflix() { openWindow(kind: .netflix, title: "Netflix", urlString: "https://www.netflix.com") }
-    func openLocalPhoto(url: URL) { openWindow(kind: .photo, title: "Photo", urlString: url.absoluteString) }
-    func openLocalVideo(url: URL) { openWindow(kind: .video, title: "Video", urlString: url.absoluteString) }
+    func openInstagram() { openWindow(kind: .instagram, title: "Instagram", urlString: "https://www.instagram.com") }
+    func openGallery() { openWindow(kind: .gallery, title: "Gallery", urlString: "spatial://gallery") }
+    func openPhotoAsset(id: String) { openWindow(kind: .photo, title: "Photo", urlString: "spatial://photo/\(id)", localAssetID: id) }
+    func openVideoAsset(id: String) { openWindow(kind: .video, title: "Video", urlString: "spatial://video/\(id)", localAssetID: id) }
 
     func selectWindow(id: UUID) {
         guard let item = windows.first(where: { $0.id == id }) else { return }
@@ -92,11 +104,13 @@ final class AppState: ObservableObject {
     }
 
     func closeWindow(id: UUID) {
-        if windows.count <= 1 {
+        guard let item = windows.first(where: { $0.id == id }) else { return }
+        if item.isPrimary {
             if let idx = windows.firstIndex(where: { $0.id == id }) {
                 windows[idx].title = "YouTube"; windows[idx].urlString = "https://www.youtube.com"
                 windows[idx].kind = .youtube; windows[idx].navigationToken &+= 1
                 urlInput = windows[idx].urlString
+                showPrimarySettings = false
             }
             return
         }
@@ -108,13 +122,13 @@ final class AppState: ObservableObject {
 
     func navigateActive(to raw: String) {
         let normalized = normalizedURLString(from: raw)
-        let kind: WindowKind = normalized.contains("youtube") ? .youtube : (normalized.contains("netflix") ? .netflix : .web)
+        let kind: WindowKind = normalized.contains("instagram") ? .instagram : (normalized.contains("youtube") ? .youtube : (normalized.contains("netflix") ? .netflix : .web))
         let title = URL(string: normalized)?.host?.replacingOccurrences(of: "www.", with: "") ?? "Web"
         if let idx = windows.firstIndex(where: { $0.id == activeWindowID }) {
             windows[idx].urlString = normalized; windows[idx].title = title.capitalized
             windows[idx].kind = kind; windows[idx].navigationToken &+= 1
         }
-        urlInput = normalized; showAddressBar = false
+        urlInput = normalized; showAddressBar = false; showGlassKeyboard = false; showPrimarySettings = false
     }
 
     func updateWindowMeta(id: UUID, isLoading: Bool, canGoBack: Bool, canGoForward: Bool, title: String?) {
