@@ -1,4 +1,4 @@
-name: SpatialPocket
+﻿name: SpatialPocket
 options:
   bundleIdPrefix: com.alaa
   deploymentTarget:
@@ -19,14 +19,14 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alaa.spatialpocket
-        MARKETING_VERSION: "2.2.0"
-        CURRENT_PROJECT_VERSION: "12"
+        MARKETING_VERSION: "2.3.0"
+        CURRENT_PROJECT_VERSION: "13"
         GENERATE_INFOPLIST_FILE: "YES"
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
         INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
         INFOPLIST_KEY_UIUserInterfaceStyle: "Dark"
         INFOPLIST_KEY_UIStatusBarStyle: "UIStatusBarStyleLightContent"
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: "YES"
-        INFOPLIST_KEY_NSCameraUsageDescription: "SpatialPocket uses the camera for AR spatial browsing, wall detection, and hand occlusion."
+        INFOPLIST_KEY_NSCameraUsageDescription: "SpatialPocket uses the camera for AR spatial browsing."
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: "YES"
