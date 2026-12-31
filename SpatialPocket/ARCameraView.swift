@@ -259,13 +259,16 @@ struct PrimarySettingsPanel: View {
                     .background(Color.white.opacity(0.12), in: Capsule())
                 }
                 Button {
-                    state.isVRMode = true
-                    withAnimation(.easeInOut(duration: 0.25)) { state.showPrimarySettings = false }
+                    state.isVRMode.toggle()
+                    if state.isVRMode {
+                        withAnimation(.easeInOut(duration: 0.25)) { state.showPrimarySettings = false }
+                    }
                 } label: {
-                    Label("VR", systemImage: "eyeglasses").font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.black)
+                    Label(state.isVRMode ? "Exit VR" : "VR", systemImage: state.isVRMode ? "xmark.circle.fill" : "eyeglasses")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(state.isVRMode ? .white : .black)
                         .padding(.horizontal, 18).padding(.vertical, 12)
-                        .background(Color.white, in: Capsule())
+                        .background(state.isVRMode ? Color.red.opacity(0.75) : Color.white, in: Capsule())
                 }
                 Button { state.recenterTrigger &+= 1 } label: {
                     Image(systemName: "scope").font(.system(size: 17, weight: .semibold)).foregroundColor(.white)
@@ -286,6 +289,16 @@ struct PrimarySettingsPanel: View {
                 HStack(spacing: 12) {
                     Label("Screen", systemImage: "sun.max.fill").font(.system(size: 13, weight: .medium)).frame(width: 92, alignment: .leading)
                     Slider(value: $state.brightness, in: 0.05...1.0)
+                }
+                if state.isVRMode {
+                    HStack(spacing: 10) {
+                        Text("IPD").font(.system(size: 12, weight: .semibold)).frame(width: 44, alignment: .leading)
+                        Slider(value: $state.vrIPD, in: -1...1)
+                        Text("Size").font(.system(size: 12, weight: .semibold)).frame(width: 34)
+                        Slider(value: $state.vrZoom, in: 0.65...1.45)
+                        Text("Curve").font(.system(size: 12, weight: .semibold)).frame(width: 42)
+                        Slider(value: $state.vrLensCurve, in: 0...1)
+                    }
                 }
             }.foregroundColor(.white)
 
