@@ -1,14 +1,16 @@
 import SwiftUI
 
 struct ContentView: View {
-    @StateObject private var state = AppState()
+    @EnvironmentObject var appState: AppState
 
     var body: some View {
         ZStack {
-            SpatialARView(state: state)
+            Color.black.ignoresSafeArea()
+            SpatialAREngineView()
+                .environmentObject(appState)
                 .ignoresSafeArea()
-                .clipped()
         }
-        .onChange(of: state.brightness) { v in UIScreen.main.brightness = CGFloat(v) }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
     }
 }

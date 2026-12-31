@@ -1,139 +1,132 @@
 import SwiftUI
-import UIKit
+import Combine
+import Photos
 
-enum EnvironmentMode: String, CaseIterable, Identifiable {
+enum ViewEnvironmentMode: String, CaseIterable {
     case ar = "AR"
     case black = "Black"
-    var id: String { rawValue }
 }
 
-enum WindowKind: String, Equatable {
-    case youtube, netflix, instagram, web, gallery, photo, video
+enum WindowKind: Equatable {
+    case web(url: String, isPortrait: Bool = false)
+    case gallery
+    case localMedia(assetId: String, isVideo: Bool, aspect: CGFloat)
 }
 
-struct SpatialWindowItem: Identifiable, Equatable {
-    let id: UUID
-    var title: String
-    var urlString: String
-    var kind: WindowKind
-    var isPrimary: Bool
-    var navigationToken: Int
-    var localAssetID: String?
-    var isLoading: Bool = false
-    var canGoBack: Bool = false
-    var canGoForward: Bool = false
+final class SpatialWindowModel: Identifiable, ObservableObject {
+    let id = UUID()
+    let isPrimary: Bool
+    @Published var kind: WindowKind
+    @Published var title: String
 
-    init(id: UUID = UUID(), title: String, urlString: String, kind: WindowKind, isPrimary: Bool = false, navigationToken: Int = 1, localAssetID: String? = nil) {
-        self.id = id; self.title = title; self.urlString = urlString; self.kind = kind
-        self.isPrimary = isPrimary; self.navigationToken = navigationToken; self.localAssetID = localAssetID
+    init(isPrimary: Bool, kind: WindowKind, title: String) {
+        self.isPrimary = isPrimary
+        self.kind = kind
+        self.title = title
     }
 }
 
 @MainActor
 final class AppState: ObservableObject {
-    @Published var windows: [SpatialWindowItem]
-    @Published var activeWindowID: UUID
-    @Published var urlInput: String = "https://www.youtube.com"
-    @Published var keyboardText: String = ""
-    @Published var keyboardTargetsWebInput: Bool = false
-
-    @Published var environmentMode: EnvironmentMode = .ar
-    @Published var cameraDim: Double = 0.0
-    @Published var brightness: Double = Double(UIScreen.main.brightness)
-
+    @Published var windows: [SpatialWindowModel] = [
+        SpatialWindowModel(isPrimary: true, kind: .web(url: "https://www.youtube.com"), title: "YouTube")
+    ]
+    @Published var activeWindowId: UUID?
+    @Published var envMode: ViewEnvironmentMode = .ar
     @Published var isVRMode: Bool = false
-    @Published var vrIPD: Double = 0.0
-    @Published var vrZoom: Double = 1.0
-    @Published var vrLensCurve: Double = 0.42
-    @Published var vrRecenterTrigger: Int = 0
-    @Published var recenterTrigger: Int = 0
-
-    @Published var showPrimarySettings: Bool = false
-    @Published var showGlassKeyboard: Bool = false
-
-    @Published var backTrigger: Int = 0
-    @Published var forwardTrigger: Int = 0
-    @Published var reloadTrigger: Int = 0
+    @Published var showSettings: Bool = false
+    @Published var cameraDim: Float = 0.0
+    @Published var vrIPD: CGFloat = 0.0
+    @Published var vrScale: CGFloat = 0.88
+    @Published var vrCurve: CGFloat = 0.16
+    @Published var vrCameraZoom: CGFloat = 0.76
     @Published var ps4Connected: Bool = false
+    @Published var keyboardVisible: Bool = false
 
-    let maxWindows = 4
+    let recenterTrigger = PassthroughSubject<Void, Never>()
+    let toggleSettingsTrigger = PassthroughSubject<Void, Never>()
+    let toggleKeyboardTrigger = PassthroughSubject<Void, Never>()
+    let settingsChangedTrigger = PassthroughSubject<Void, Never>()
 
     init() {
-        let initial = SpatialWindowItem(title: "YouTube", urlString: "https://www.youtube.com", kind: .youtube, isPrimary: true)
-        self.windows = [initial]
-        self.activeWindowID = initial.id
+        activeWindowId = windows.first?.id
     }
 
-    var activeWindow: SpatialWindowItem? { windows.first(where: { $0.id == activeWindowID }) ?? windows.first }
-
-    func normalizedURLString(from raw: String) -> String {
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return "https://www.youtube.com" }
-        if t.hasPrefix("http://") || t.hasPrefix("https://") { return t }
-        if t.contains(".") && !t.contains(" ") { return "https://" + t }
-        let enc = t.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? t
-        return "https://duckduckgo.com/?q=\(enc)"
-    }
-
-    func openWindow(kind: WindowKind, title: String, urlString: String, localAssetID: String? = nil) {
-        if windows.count >= maxWindows {
-            if let idx = windows.firstIndex(where: { !$0.isPrimary }) ?? windows.firstIndex(where: { $0.id == activeWindowID }) {
-                windows[idx].title = title; windows[idx].urlString = urlString
-                windows[idx].kind = kind; windows[idx].localAssetID = localAssetID
-                windows[idx].navigationToken &+= 1
-                activeWindowID = windows[idx].id
-            }
-        } else {
-            let item = SpatialWindowItem(title: title, urlString: urlString, kind: kind, isPrimary: false, localAssetID: localAssetID)
-            windows.append(item); activeWindowID = item.id
+    func openYouTube() {
+        if let p = windows.first {
+            p.kind = .web(url: "https://www.youtube.com", isPortrait: false)
+            p.title = "YouTube"
+            activeWindowId = p.id
+            showSettings = false
+            settingsChangedTrigger.send()
         }
-        urlInput = urlString
-        showPrimarySettings = false
     }
 
-    func openYouTube() { openWindow(kind: .youtube, title: "YouTube", urlString: "https://www.youtube.com") }
-    func openNetflix() { openWindow(kind: .netflix, title: "Netflix", urlString: "https://www.netflix.com") }
-    func openInstagram() { openWindow(kind: .instagram, title: "Instagram", urlString: "https://www.instagram.com") }
-    func openGallery() { openWindow(kind: .gallery, title: "Gallery", urlString: "spatial://gallery") }
-    func openPhotoAsset(id: String) { openWindow(kind: .photo, title: "Photo", urlString: "spatial://photo/\(id)", localAssetID: id) }
-    func openVideoAsset(id: String) { openWindow(kind: .video, title: "Video", urlString: "spatial://video/\(id)", localAssetID: id) }
-
-    func selectWindow(id: UUID) {
-        guard let item = windows.first(where: { $0.id == id }) else { return }
-        activeWindowID = item.id; urlInput = item.urlString
+    func openInstagram() {
+        let model = SpatialWindowModel(
+            isPrimary: false,
+            kind: .web(url: "https://www.instagram.com", isPortrait: true),
+            title: "Instagram"
+        )
+        windows.append(model)
+        activeWindowId = model.id
+        showSettings = false
+        settingsChangedTrigger.send()
     }
 
-    func closeWindow(id: UUID) {
-        guard let item = windows.first(where: { $0.id == id }) else { return }
-        if item.isPrimary {
-            if let idx = windows.firstIndex(where: { $0.id == id }) {
-                windows[idx].title = "YouTube"; windows[idx].urlString = "https://www.youtube.com"
-                windows[idx].kind = .youtube; windows[idx].navigationToken &+= 1
-                urlInput = windows[idx].urlString
-                showPrimarySettings = false
-            }
+    func openDuckDuckGo() {
+        let model = SpatialWindowModel(
+            isPrimary: false,
+            kind: .web(url: "https://duckduckgo.com", isPortrait: false),
+            title: "Web"
+        )
+        windows.append(model)
+        activeWindowId = model.id
+        showSettings = false
+        settingsChangedTrigger.send()
+    }
+
+    func openGallery() {
+        if let existing = windows.first(where: { if case .gallery = $0.kind { return true }; return false }) {
+            activeWindowId = existing.id
+            showSettings = false
+            settingsChangedTrigger.send()
             return
         }
-        windows.removeAll { $0.id == id }
-        if activeWindowID == id, let first = windows.first {
-            activeWindowID = first.id; urlInput = first.urlString
-        }
+        let model = SpatialWindowModel(isPrimary: false, kind: .gallery, title: "Gallery")
+        windows.append(model)
+        activeWindowId = model.id
+        showSettings = false
+        settingsChangedTrigger.send()
     }
 
-    func navigateActive(to raw: String) {
-        let normalized = normalizedURLString(from: raw)
-        let kind: WindowKind = normalized.contains("instagram") ? .instagram : (normalized.contains("youtube") ? .youtube : (normalized.contains("netflix") ? .netflix : .web))
-        let title = URL(string: normalized)?.host?.replacingOccurrences(of: "www.", with: "") ?? "Web"
-        if let idx = windows.firstIndex(where: { $0.id == activeWindowID }) {
-            windows[idx].urlString = normalized; windows[idx].title = title.capitalized
-            windows[idx].kind = kind; windows[idx].navigationToken &+= 1
-        }
-        urlInput = normalized; showGlassKeyboard = false; showPrimarySettings = false
+    func openLocalMedia(asset: PHAsset) {
+        let w = CGFloat(max(asset.pixelWidth, 1))
+        let h = CGFloat(max(asset.pixelHeight, 1))
+        let aspect = w / h
+        let isVideo = asset.mediaType == .video
+        let model = SpatialWindowModel(
+            isPrimary: false,
+            kind: .localMedia(assetId: asset.localIdentifier, isVideo: isVideo, aspect: aspect),
+            title: isVideo ? "Video" : "Photo"
+        )
+        windows.append(model)
+        activeWindowId = model.id
+        showSettings = false
+        settingsChangedTrigger.send()
     }
 
-    func updateWindowMeta(id: UUID, isLoading: Bool, canGoBack: Bool, canGoForward: Bool, title: String?) {
+    func closeWindow(_ id: UUID) {
         guard let idx = windows.firstIndex(where: { $0.id == id }) else { return }
-        windows[idx].isLoading = isLoading; windows[idx].canGoBack = canGoBack; windows[idx].canGoForward = canGoForward
-        if let t = title, !t.isEmpty { windows[idx].title = t }
+        if windows[idx].isPrimary {
+            showSettings = false
+            recenterTrigger.send()
+            return
+        }
+        windows.remove(at: idx)
+        if activeWindowId == id {
+            activeWindowId = windows.first?.id
+        }
+        settingsChangedTrigger.send()
     }
 }

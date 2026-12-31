@@ -1,12 +1,15 @@
-﻿import SwiftUI
+import SwiftUI
 
 @main
 struct SpatialPocketApp: App {
+    @StateObject private var appState = AppState()
+
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .environmentObject(appState)
                 .preferredColorScheme(.dark)
-                .background(Color.black.ignoresSafeArea())
+                .statusBarHidden(true)
         }
     }
 }

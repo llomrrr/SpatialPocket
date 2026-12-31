@@ -1,15 +1,22 @@
-﻿name: SpatialPocket
+name: SpatialPocket
 options:
   bundleIdPrefix: com.alaa
   deploymentTarget:
     iOS: "16.0"
 settings:
   base:
+    MARKETING_VERSION: "2.4.3"
+    CURRENT_PROJECT_VERSION: "20"
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    CODE_SIGNING_ALLOWED: "NO"
-    CODE_SIGNING_REQUIRED: "NO"
-    DEVELOPMENT_TEAM: ""
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: "NO"
+    INFOPLIST_KEY_UIUserInterfaceStyle: Dark
+    INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: "YES"
+    INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+    INFOPLIST_KEY_NSCameraUsageDescription: "Camera is required to anchor floating spatial windows in your room."
+    INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Photo Library access is required to browse and display your photos and videos in the spatial gallery."
+    INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: "YES"
 targets:
   SpatialPocket:
     type: application
@@ -19,15 +26,11 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alaa.spatialpocket
-        MARKETING_VERSION: "2.4.2"
-        CURRENT_PROJECT_VERSION: "19"
         GENERATE_INFOPLIST_FILE: "YES"
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
-        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
-        INFOPLIST_KEY_UIUserInterfaceStyle: "Dark"
-        INFOPLIST_KEY_UIStatusBarStyle: "UIStatusBarStyleLightContent"
-        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: "YES"
-        INFOPLIST_KEY_NSCameraUsageDescription: "SpatialPocket uses the camera for AR spatial browsing."
-        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "SpatialPocket accesses your library to show photos and videos inside the spatial gallery."
-        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: "YES"
+        INFOPLIST_KEY_UIStatusBarHidden: "YES"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGNING_ALLOWED: "NO"

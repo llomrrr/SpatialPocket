@@ -1,89 +1,221 @@
-import SwiftUI
+import UIKit
 
-struct GlassKeyboardView: View {
-    @Binding var text: String
-    let onType: (String) -> Void
-    let onBackspace: () -> Void
-    let onClear: () -> Void
-    let onGo: () -> Void
-    let onClose: () -> Void
+final class GlassKeyboardView: UIView {
+    var onType: ((String) -> Void)?
+    var onBackspace: (() -> Void)?
+    var onSubmit: (() -> Void)?
+    var onDismiss: (() -> Void)?
 
-    @State private var shift = false
-    @State private var symbols = false
+    private var isShift = false
+    private var isNumbers = false
+    private let previewLabel = UILabel()
+    private let keysStack = UIStackView()
+    private(set) var currentText: String = ""
 
-    private let alphaRows = [
+    private let letterRows: [[String]] = [
         ["q","w","e","r","t","y","u","i","o","p"],
         ["a","s","d","f","g","h","j","k","l"],
-        ["z","x","c","v","b","n","m","."]
+        ["⇧","z","x","c","v","b","n","m","⌫"],
+        ["123","space",".com","Go"]
     ]
-    private let symRows = [
+
+    private let numberRows: [[String]] = [
         ["1","2","3","4","5","6","7","8","9","0"],
-        ["-","/",":",";","(",")","&","@","\""],
-        [".",",","?","!","'","_","#","%"]
+        ["-","/",":",";","(",")","$","&","@"],
+        ["#",".","?","!","'","\"","_","=","⌫"],
+        ["ABC","space",".com","Go"]
     ]
 
-    var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Text(text.isEmpty ? "Type here..." : text)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(text.isEmpty ? .white.opacity(0.45) : .white)
-                    .lineLimit(1)
-                Spacer()
-                if !text.isEmpty {
-                    Button(action: onClear) {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 18)).foregroundColor(.white.opacity(0.65))
-                    }
-                }
-                Button(action: onClose) {
-                    Image(systemName: "keyboard.chevron.compact.down").font(.system(size: 18)).foregroundColor(.white.opacity(0.9))
-                }
-            }
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(Color.white.opacity(0.08), in: Capsule())
-
-            let rows = symbols ? symRows : alphaRows
-            ForEach(0..<rows.count, id: \.self) { r in
-                HStack(spacing: 6) {
-                    if r == 2 && !symbols {
-                        keyBtn(shift ? "SHIFT" : "shift", width: 64) { shift.toggle() }
-                    }
-                    ForEach(rows[r], id: \.self) { k in
-                        let ch = (shift && !symbols) ? k.uppercased() : k
-                        keyBtn(ch, width: 46) { onType(ch) }
-                    }
-                    if r == 2 {
-                        keyBtn("⌫", width: 58, action: onBackspace)
-                    }
-                }
-            }
-
-            HStack(spacing: 8) {
-                keyBtn(symbols ? "ABC" : "123", width: 68) { symbols.toggle() }
-                keyBtn("space", width: 220) { onType(" ") }
-                keyBtn(".com", width: 68) { onType(".com") }
-                Button(action: onGo) {
-                    Text("Go").font(.system(size: 15, weight: .bold))
-                        .foregroundColor(.black)
-                        .frame(width: 82, height: 42)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-            }
-        }
-        .padding(14)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(
-            LinearGradient(colors: [Color.white.opacity(0.45), Color.white.opacity(0.08)], startPoint: .top, endPoint: .bottom), lineWidth: 1))
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setupUI()
     }
 
-    private func keyBtn(_ label: String, width: CGFloat, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: label.count > 1 ? 13 : 17, weight: .medium))
-                .foregroundColor(.white)
-                .frame(width: width, height: 42)
-                .background(Color.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func setupUI() {
+        backgroundColor = .clear
+        layer.cornerRadius = 26
+        layer.masksToBounds = true
+        layer.borderWidth = 1.0
+        layer.borderColor = UIColor.white.withAlphaComponent(0.24).cgColor
+
+        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+        blur.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(blur)
+
+        let topBar = UIStackView()
+        topBar.axis = .horizontal
+        topBar.spacing = 10
+        topBar.alignment = .center
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(topBar)
+
+        let previewWrap = UIView()
+        previewWrap.backgroundColor = UIColor.black.withAlphaComponent(0.32)
+        previewWrap.layer.cornerRadius = 14
+        previewWrap.layer.borderWidth = 1
+        previewWrap.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+
+        previewLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+        previewLabel.textColor = .white
+        previewLabel.text = "Type here..."
+        previewLabel.alpha = 0.65
+        previewLabel.translatesAutoresizingMaskIntoConstraints = false
+        previewWrap.addSubview(previewLabel)
+
+        let clearBtn = makeIconButton(systemName: "xmark.circle.fill")
+        clearBtn.addTarget(self, action: #selector(clearTapped), for: .touchUpInside)
+
+        let closeBtn = makeIconButton(systemName: "keyboard.chevron.compact.down")
+        closeBtn.addTarget(self, action: #selector(dismissTapped), for: .touchUpInside)
+
+        topBar.addArrangedSubview(previewWrap)
+        topBar.addArrangedSubview(clearBtn)
+        topBar.addArrangedSubview(closeBtn)
+
+        keysStack.axis = .vertical
+        keysStack.spacing = 8
+        keysStack.distribution = .fillEqually
+        keysStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(keysStack)
+
+        NSLayoutConstraint.activate([
+            blur.topAnchor.constraint(equalTo: topAnchor),
+            blur.bottomAnchor.constraint(equalTo: bottomAnchor),
+            blur.leadingAnchor.constraint(equalTo: leadingAnchor),
+            blur.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            topBar.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            topBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            topBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            topBar.heightAnchor.constraint(equalToConstant: 42),
+
+            previewWrap.heightAnchor.constraint(equalToConstant: 40),
+            previewLabel.leadingAnchor.constraint(equalTo: previewWrap.leadingAnchor, constant: 14),
+            previewLabel.trailingAnchor.constraint(equalTo: previewWrap.trailingAnchor, constant: -14),
+            previewLabel.centerYAnchor.constraint(equalTo: previewWrap.centerYAnchor),
+
+            clearBtn.widthAnchor.constraint(equalToConstant: 38),
+            clearBtn.heightAnchor.constraint(equalToConstant: 38),
+            closeBtn.widthAnchor.constraint(equalToConstant: 42),
+            closeBtn.heightAnchor.constraint(equalToConstant: 38),
+
+            keysStack.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 10),
+            keysStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            keysStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            keysStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14)
+        ])
+
+        rebuildKeys()
+    }
+
+    func setPreviewText(_ text: String) {
+        currentText = text
+        previewLabel.text = text.isEmpty ? "Type here..." : text
+        previewLabel.alpha = text.isEmpty ? 0.55 : 1.0
+    }
+
+    private func makeIconButton(systemName: String) -> UIButton {
+        let btn = UIButton(type: .custom)
+        btn.setImage(UIImage(systemName: systemName), for: .normal)
+        btn.tintColor = .white
+        btn.backgroundColor = UIColor.white.withAlphaComponent(0.14)
+        btn.layer.cornerRadius = 19
+        return btn
+    }
+
+    private func rebuildKeys() {
+        for v in keysStack.arrangedSubviews {
+            keysStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
         }
-        .hoverEffect(.highlight)
+        let rows = isNumbers ? numberRows : letterRows
+        for row in rows {
+            let rowStack = UIStackView()
+            rowStack.axis = .horizontal
+            rowStack.spacing = 7
+            rowStack.distribution = .fillProportionally
+            for label in row {
+                let btn = UIButton(type: .custom)
+                let shown = (!isNumbers && isShift && label.count == 1) ? label.uppercased() : label
+                btn.setTitle(shown, for: .normal)
+                btn.titleLabel?.font = .systemFont(ofSize: label == "space" ? 16 : 20, weight: .semibold)
+                btn.setTitleColor(label == "Go" ? .black : .white, for: .normal)
+                btn.backgroundColor = (label == "Go")
+                    ? UIColor.white.withAlphaComponent(0.92)
+                    : (label == "⇧" && isShift ? UIColor.white.withAlphaComponent(0.36) : UIColor.white.withAlphaComponent(0.15))
+                btn.layer.cornerRadius = 12
+                btn.layer.borderWidth = 0.8
+                btn.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+                btn.accessibilityIdentifier = label
+                btn.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
+
+                if label == "space" {
+                    btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
+                } else if label == "Go" {
+                    btn.widthAnchor.constraint(equalToConstant: 112).isActive = true
+                } else if label == "⇧" || label == "⌫" || label == "123" || label == "ABC" {
+                    btn.widthAnchor.constraint(equalToConstant: 76).isActive = true
+                }
+
+                rowStack.addArrangedSubview(btn)
+            }
+            keysStack.addArrangedSubview(rowStack)
+        }
+    }
+
+    @objc private func clearTapped() {
+        while !currentText.isEmpty {
+            currentText.removeLast()
+            onBackspace?()
+        }
+        setPreviewText("")
+    }
+
+    @objc private func dismissTapped() {
+        onDismiss?()
+    }
+
+    @objc private func keyTapped(_ sender: UIButton) {
+        let key = sender.accessibilityIdentifier ?? ""
+        let orig = sender.backgroundColor
+        UIView.animate(withDuration: 0.08, animations: {
+            sender.transform = CGAffineTransform(scaleX: 0.93, y: 0.93)
+            sender.backgroundColor = UIColor.white.withAlphaComponent(0.45)
+        }) { _ in
+            UIView.animate(withDuration: 0.12) {
+                sender.transform = .identity
+                sender.backgroundColor = orig
+            }
+        }
+        switch key {
+        case "⇧": isShift.toggle(); rebuildKeys()
+        case "123": isNumbers = true; rebuildKeys()
+        case "ABC": isNumbers = false; rebuildKeys()
+        case "⌫":
+            if !currentText.isEmpty { currentText.removeLast() }
+            setPreviewText(currentText)
+            onBackspace?()
+        case "Go": onSubmit?()
+        case "space":
+            currentText.append(" ")
+            setPreviewText(currentText)
+            onType?(" ")
+        default:
+            let out = (!isNumbers && isShift && key.count == 1) ? key.uppercased() : key
+            currentText.append(out)
+            setPreviewText(currentText)
+            onType?(out)
+        }
+    }
+
+    @discardableResult
+    func pressAt(localPoint pt: CGPoint) -> Bool {
+        if let btn = hitTest(pt, with: nil) as? UIButton {
+            btn.sendActions(for: .touchUpInside)
+            return true
+        }
+        return false
     }
 }
