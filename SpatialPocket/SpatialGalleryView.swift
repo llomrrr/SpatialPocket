@@ -102,9 +102,7 @@ struct SpatialGalleryView: View {
                 }
             }
         }
-        .onAppear {
-            requestPermissionAndLoad()
-        }
+        .onAppear { requestPermissionAndLoad() }
     }
 
     private func requestPermissionAndLoad() {
@@ -116,9 +114,7 @@ struct SpatialGalleryView: View {
             PHPhotoLibrary.requestAuthorization(for: .readWrite) { newStatus in
                 DispatchQueue.main.async {
                     self.authStatus = newStatus
-                    if newStatus == .authorized || newStatus == .limited {
-                        self.loadAssets()
-                    }
+                    if newStatus == .authorized || newStatus == .limited { self.loadAssets() }
                 }
             }
         }
@@ -154,9 +150,7 @@ struct SpatialGalleryView: View {
             options: opts
         ) { img, _ in
             if let img = img {
-                DispatchQueue.main.async {
-                    self.thumbs[asset.localIdentifier] = img
-                }
+                DispatchQueue.main.async { self.thumbs[asset.localIdentifier] = img }
             }
         }
     }

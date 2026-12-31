@@ -85,22 +85,18 @@ final class GlassKeyboardView: UIView {
             blur.bottomAnchor.constraint(equalTo: bottomAnchor),
             blur.leadingAnchor.constraint(equalTo: leadingAnchor),
             blur.trailingAnchor.constraint(equalTo: trailingAnchor),
-
             topBar.topAnchor.constraint(equalTo: topAnchor, constant: 12),
             topBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             topBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             topBar.heightAnchor.constraint(equalToConstant: 42),
-
             previewWrap.heightAnchor.constraint(equalToConstant: 40),
             previewLabel.leadingAnchor.constraint(equalTo: previewWrap.leadingAnchor, constant: 14),
             previewLabel.trailingAnchor.constraint(equalTo: previewWrap.trailingAnchor, constant: -14),
             previewLabel.centerYAnchor.constraint(equalTo: previewWrap.centerYAnchor),
-
             clearBtn.widthAnchor.constraint(equalToConstant: 38),
             clearBtn.heightAnchor.constraint(equalToConstant: 38),
             closeBtn.widthAnchor.constraint(equalToConstant: 42),
             closeBtn.heightAnchor.constraint(equalToConstant: 38),
-
             keysStack.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 10),
             keysStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             keysStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
@@ -158,7 +154,6 @@ final class GlassKeyboardView: UIView {
                 } else if label == "⇧" || label == "⌫" || label == "123" || label == "ABC" {
                     btn.widthAnchor.constraint(equalToConstant: 76).isActive = true
                 }
-
                 rowStack.addArrangedSubview(btn)
             }
             keysStack.addArrangedSubview(rowStack)
@@ -166,16 +161,11 @@ final class GlassKeyboardView: UIView {
     }
 
     @objc private func clearTapped() {
-        while !currentText.isEmpty {
-            currentText.removeLast()
-            onBackspace?()
-        }
+        while !currentText.isEmpty { currentText.removeLast(); onBackspace?() }
         setPreviewText("")
     }
 
-    @objc private func dismissTapped() {
-        onDismiss?()
-    }
+    @objc private func dismissTapped() { onDismiss?() }
 
     @objc private func keyTapped(_ sender: UIButton) {
         let key = sender.accessibilityIdentifier ?? ""

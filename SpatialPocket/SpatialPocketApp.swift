@@ -10,6 +10,9 @@ struct SpatialPocketApp: App {
                 .environmentObject(appState)
                 .preferredColorScheme(.dark)
                 .statusBarHidden(true)
+                .onAppear {
+                    UIApplication.shared.isIdleTimerDisabled = true
+                }
         }
     }
 }
