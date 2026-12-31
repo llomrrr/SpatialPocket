@@ -8,6 +8,7 @@ using System.Text;
 using QRCoder;
 
 const int Port = 7070;
+// shortcut: captures at native resolution (no scaling), so a 4K/HiDPI monitor on the libx264 fallback will lag; add a scale filter if that bites.
 const string Input = "-hide_banner -loglevel error -fflags nobuffer -f lavfi -i ddagrab=output_idx=0:framerate=60";
 // dump_extra repeats SPS/PPS on every keyframe so the phone can join (or rejoin) mid-stream.
 const string Output = "-bsf:v dump_extra -flush_packets 1 -f h264 -";

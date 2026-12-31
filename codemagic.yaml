@@ -25,5 +25,6 @@ workflows:
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/SpatialPocket.app Payload/
           zip -r SpatialPocket.ipa Payload
+          plutil -p Payload/SpatialPocket.app/Info.plist
     artifacts:
       - SpatialPocket.ipa
