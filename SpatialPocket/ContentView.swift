@@ -1,332 +1,177 @@
 import SwiftUI
-import MediaPlayer
+import PhotosUI
+import UniformTypeIdentifiers
 
-struct SystemVolumeSlider: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView {
-        let view = MPVolumeView(frame: .zero)
-        view.showsVolumeSlider = true
-        view.backgroundColor = .clear
-        return view
+struct PickedMovie: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let dst = FileManager.default.temporaryDirectory.appendingPathComponent("sp_\(UUID().uuidString).mov")
+            try? FileManager.default.removeItem(at: dst)
+            try FileManager.default.copyItem(at: received.file, to: dst)
+            return Self(url: dst)
+        }
     }
-
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }
 
 struct ContentView: View {
-    @StateObject private var appState = AppState()
-    @State private var showVRControls = true
+    @StateObject private var state = AppState()
+    @State private var pickedItem: PhotosPickerItem?
+
+    private var specularRim: some View {
+        Capsule().stroke(
+            LinearGradient(
+                colors: [Color.white.opacity(0.45), Color.white.opacity(0.14), Color.white.opacity(0.06)],
+                startPoint: .top, endPoint: .bottom
+            ), lineWidth: 1.0
+        )
+    }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.black.ignoresSafeArea()
+        ZStack {
+            SpatialARView(state: state)
+                .ignoresSafeArea()
+                .clipped()
 
-                SpatialARView(appState: appState)
-                    .ignoresSafeArea()
-                    .clipped()
-                    .zIndex(0)
+            if state.immersionDim > 0.01 {
+                Color.black.opacity(state.immersionDim).ignoresSafeArea().allowsHitTesting(false)
+            }
 
-                if appState.isVRMode {
-                    vrOverlayControls
-                        .padding(.bottom, max(geo.safeAreaInsets.bottom, 10))
-                        .zIndex(100)
-                } else {
-                    VStack(spacing: 10) {
-                        if appState.showAddressBar {
-                            addressBarPill
-                        }
-                        Spacer()
-
-                        if appState.showQuickMenu {
-                            quickOpenMenu
-                                .transition(.scale(scale: 0.92).combined(with: .opacity))
-                        }
-
-                        if appState.showQuickSettings {
-                            quickSettingsGlassCard
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
-
-                        minimalFloatingDock
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.top, max(geo.safeAreaInsets.top, 12))
-                    .padding(.bottom, max(geo.safeAreaInsets.bottom, 12))
-                    .zIndex(100)
+            if state.isVRMode { vrControls } else { hudControls }
+        }
+        .onChange(of: state.brightness) { v in UIScreen.main.brightness = CGFloat(v) }
+        .onChange(of: pickedItem) { item in
+            guard let item = item else { return }
+            Task {
+                if let movie = try? await item.loadTransferable(type: PickedMovie.self) {
+                    state.openLocalVideo(url: movie.url)
+                } else if let data = try? await item.loadTransferable(type: Data.self) {
+                    let dst = FileManager.default.temporaryDirectory.appendingPathComponent("sp_\(UUID().uuidString).jpg")
+                    try? data.write(to: dst, options: .atomic)
+                    state.openLocalPhoto(url: dst)
                 }
+                pickedItem = nil
             }
         }
-        .ignoresSafeArea()
-        .preferredColorScheme(.dark)
     }
 
-    private var vrOverlayControls: some View {
+    private var hudControls: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            if state.showQuickMenu {
+                HStack(spacing: 10) {
+                    Button { state.openYouTube() } label: {
+                        Label("YouTube", systemImage: "play.rectangle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(specularRim)
+                    }.hoverEffect(.highlight)
+                    Button { state.openNetflix() } label: {
+                        Label("Netflix", systemImage: "film.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(specularRim)
+                    }.hoverEffect(.highlight)
+                    PhotosPicker(selection: $pickedItem, matching: .any(of: [.images, .videos])) {
+                        Label("Photo / Video", systemImage: "photo.on.rectangle.angled")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(specularRim)
+                    }.hoverEffect(.highlight)
+                }.foregroundColor(.white)
+            }
+
+            if state.showAddressBar {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundColor(.white.opacity(0.65))
+                    TextField("Search or enter website", text: $state.urlInput)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .foregroundColor(.white).submitLabel(.go)
+                        .onSubmit { state.navigateActive(to: state.urlInput) }
+                    Button("Go") { state.navigateActive(to: state.urlInput) }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.white.opacity(0.22), in: Capsule())
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .frame(maxWidth: 440)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(specularRim)
+            }
+
+            if state.showQuickSettings {
+                VStack(spacing: 12) {
+                    Picker("Mode", selection: $state.environmentMode) {
+                        ForEach(EnvironmentMode.allCases) { m in Text(m.rawValue).tag(m) }
+                    }.pickerStyle(.segmented)
+                    HStack(spacing: 10) {
+                        Image(systemName: "sun.max.fill").foregroundColor(.white.opacity(0.8))
+                        Slider(value: $state.brightness, in: 0.05...1.0)
+                    }
+                    HStack(spacing: 24) {
+                        Button { state.backTrigger &+= 1 } label: { Image(systemName: "chevron.left").frame(width: 36, height: 32) }
+                        Button { state.reloadTrigger &+= 1 } label: { Image(systemName: "arrow.clockwise").frame(width: 36, height: 32) }
+                        Button { state.forwardTrigger &+= 1 } label: { Image(systemName: "chevron.right").frame(width: 36, height: 32) }
+                    }.font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+                }
+                .padding(16).frame(maxWidth: 340)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(
+                    LinearGradient(colors: [Color.white.opacity(0.42), Color.white.opacity(0.08)], startPoint: .top, endPoint: .bottom), lineWidth: 1))
+            }
+
+            HStack(spacing: 10) {
+                dockBtn("plus") { state.showQuickMenu.toggle(); state.showAddressBar = false; state.showQuickSettings = false }
+                dockBtn("magnifyingglass") { state.showAddressBar.toggle(); state.showQuickMenu = false; state.showQuickSettings = false }
+                dockBtn("eyeglasses") { state.isVRMode = true; state.showQuickMenu = false; state.showAddressBar = false; state.showQuickSettings = false }
+                dockBtn("scope") { state.recenterTrigger &+= 1 }
+                dockBtn("slider.horizontal.3") { state.showQuickSettings.toggle(); state.showQuickMenu = false; state.showAddressBar = false }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(specularRim)
+            .shadow(color: .black.opacity(0.38), radius: 22, y: 10)
+            .padding(.bottom, 16)
+        }
+    }
+
+    private var vrControls: some View {
         VStack {
             Spacer()
-            if showVRControls {
-                HStack(spacing: 10) {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            appState.isVRMode = false
-                        }
-                    } label: {
-                        Label("Exit", systemImage: "xmark.circle.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.white, in: Capsule())
-                    }
-                    .hoverEffect(.highlight)
-
-                    Button {
-                        appState.environmentMode = (appState.environmentMode == .ar) ? .black : .ar
-                    } label: {
-                        Text(appState.environmentMode == .ar ? "AR" : "Black")
-                            .font(.caption.weight(.bold))
-                            .foregroundColor(appState.environmentMode == .ar ? .black : .white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(appState.environmentMode == .ar ? Color.cyan : Color.white.opacity(0.18), in: Capsule())
-                    }
-                    .hoverEffect(.highlight)
-
-                    HStack(spacing: 3) {
-                        Text("IPD").font(.caption2.weight(.semibold)).foregroundColor(.white.opacity(0.8))
-                        Slider(value: $appState.vrIPD, in: -40...40).frame(width: 62).tint(.cyan)
-                    }
-
-                    HStack(spacing: 3) {
-                        Text("Curve").font(.caption2.weight(.semibold)).foregroundColor(.white.opacity(0.8))
-                        Slider(value: $appState.vrLensCurve, in: 0...1).frame(width: 58).tint(.white)
-                    }
-
-                    Button { appState.recenter() } label: {
-                        Image(systemName: "scope")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 28, height: 28)
-                            .background(Color.white.opacity(0.18), in: Circle())
-                    }
-                    .hoverEffect(.highlight)
-
-                    Button { showVRControls = false } label: {
-                        Image(systemName: "eye.slash")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.85))
-                            .frame(width: 28, height: 28)
-                            .background(Color.white.opacity(0.14), in: Circle())
-                    }
-                    .hoverEffect(.highlight)
+            HStack(spacing: 14) {
+                Button { state.isVRMode = false } label: {
+                    Label("Exit", systemImage: "xmark.circle.fill").font(.caption.bold())
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Color.white, in: Capsule()).foregroundColor(.black)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 1))
-            } else {
-                Button { showVRControls = true } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.white.opacity(0.65))
-                        .padding(10)
-                        .background(Color.black.opacity(0.45), in: Circle())
-                }
-                .hoverEffect(.highlight)
+                Button(state.environmentMode.rawValue) {
+                    state.environmentMode = state.environmentMode == .ar ? .black : .ar
+                }.font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.cyan, in: Capsule()).foregroundColor(.black)
+                HStack(spacing: 4) { Text("IPD").font(.caption2); Slider(value: $state.vrIPD, in: -1...1).frame(width: 68) }
+                HStack(spacing: 4) { Text("Size").font(.caption2); Slider(value: $state.vrZoom, in: 0.65...1.45).frame(width: 68) }
+                HStack(spacing: 4) { Text("Curve").font(.caption2); Slider(value: $state.vrLensCurve, in: 0...1).frame(width: 58) }
+                Button { state.vrRecenterTrigger &+= 1 } label: { Image(systemName: "scope") }
             }
+            .foregroundColor(.white).padding(.horizontal, 14).padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(specularRim)
+            .padding(.bottom, 12)
         }
     }
 
-    private var addressBarPill: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundColor(.white.opacity(0.7))
-
-            TextField("Search or enter URL...", text: $appState.urlInput)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled(true)
-                .keyboardType(.URL)
-                .submitLabel(.go)
-                .foregroundColor(.white)
-                .onSubmit { appState.navigateActive(to: appState.urlInput) }
-
-            Button { appState.navigateActive(to: appState.urlInput) } label: {
-                Image(systemName: "arrow.right.circle.fill")
-                    .font(.system(size: 20))
-                    .foregroundColor(.cyan)
-            }
-            .hoverEffect(.highlight)
-
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) { appState.showAddressBar = false }
-            } label: {
-                Image(systemName: "xmark.circle.fill").foregroundColor(.white.opacity(0.6))
-            }
-            .hoverEffect(.highlight)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 1))
-    }
-
-    private var quickOpenMenu: some View {
-        HStack(spacing: 18) {
-            quickMenuTile(title: "YouTube", icon: "play.rectangle.fill", color: .red) { appState.openYouTube() }
-            quickMenuTile(title: "Netflix", icon: "film.fill", color: .red) { appState.openNetflix() }
-        }
-        .padding(16)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(Color.white.opacity(0.32), lineWidth: 1))
-    }
-
-    private func quickMenuTile(title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 8) {
-                ZStack {
-                    Circle()
-                        .fill(color.opacity(0.22))
-                        .frame(width: 58, height: 58)
-                        .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
-                    Image(systemName: icon)
-                        .font(.system(size: 24, weight: .semibold))
-                        .foregroundColor(color)
-                }
-                Text(title).font(.caption.weight(.semibold)).foregroundColor(.white)
-            }
-            .frame(width: 96)
-            .padding(.vertical, 6)
-        }
-        .hoverEffect(.highlight)
-    }
-
-    private var quickSettingsGlassCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                ForEach(EnvironmentMode.allCases) { mode in
-                    Button { appState.environmentMode = mode } label: {
-                        Text(mode.rawValue)
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(appState.environmentMode == mode ? .black : .white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(appState.environmentMode == mode ? Color.white : Color.white.opacity(0.14), in: Capsule())
-                    }
-                    .hoverEffect(.highlight)
-                }
-            }
-
-            if appState.environmentMode == .ar {
-                HStack {
-                    Image(systemName: "circle.lefthalf.filled").foregroundColor(.white.opacity(0.8))
-                    Slider(value: $appState.immersionDim, in: 0...0.85).tint(.cyan)
-                }
-
-                Toggle(isOn: $appState.occlusionEnabled) {
-                    Label("Hand Occlusion (إيدك فوق الشاشة)", systemImage: "hand.raised.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.white)
-                }
-                .tint(.cyan)
-            } else {
-                Text("الكاميرا مطفية فعلياً لتوفير البطارية وتخفيف الحرارة (CoreMotion)")
-                    .font(.caption2)
-                    .foregroundColor(.green.opacity(0.9))
-            }
-
-            HStack {
-                Image(systemName: "sun.max.fill").foregroundColor(.yellow)
-                Slider(value: Binding(get: { appState.brightness }, set: { appState.setBrightness($0) }), in: 0.05...1.0).tint(.yellow)
-            }
-
-            HStack {
-                Image(systemName: "speaker.wave.2.fill").foregroundColor(.white.opacity(0.85))
-                SystemVolumeSlider().frame(height: 28)
-            }
-
-            HStack {
-                Button { appState.backTrigger &+= 1 } label: {
-                    Image(systemName: "chevron.left").frame(maxWidth: .infinity).padding(.vertical, 8)
-                }
-                .disabled(!(appState.activeWindow?.canGoBack ?? false))
-                .hoverEffect(.highlight)
-
-                Button { appState.reloadTrigger &+= 1 } label: {
-                    Image(systemName: "arrow.clockwise").frame(maxWidth: .infinity).padding(.vertical, 8)
-                }
-                .hoverEffect(.highlight)
-
-                Button { appState.forwardTrigger &+= 1 } label: {
-                    Image(systemName: "chevron.right").frame(maxWidth: .infinity).padding(.vertical, 8)
-                }
-                .disabled(!(appState.activeWindow?.canGoForward ?? false))
-                .hoverEffect(.highlight)
-            }
-            .foregroundColor(.white)
-            .background(Color.white.opacity(0.12), in: Capsule())
-        }
-        .padding(16)
-        .frame(maxWidth: 360)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.white.opacity(0.28), lineWidth: 1))
-    }
-
-    private var minimalFloatingDock: some View {
-        HStack(spacing: 12) {
-            ZStack(alignment: .topTrailing) {
-                dockButton(icon: "plus", active: appState.showQuickMenu) {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                        appState.showQuickSettings = false
-                        appState.showQuickMenu.toggle()
-                    }
-                }
-                if appState.windows.count > 1 {
-                    Text("\(appState.windows.count)")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(.black)
-                        .frame(width: 15, height: 15)
-                        .background(Color.cyan, in: Circle())
-                        .offset(x: 3, y: -3)
-                        .allowsHitTesting(false)
-                }
-            }
-
-            dockButton(icon: "magnifyingglass", active: appState.showAddressBar) {
-                withAnimation(.easeOut(duration: 0.2)) { appState.showAddressBar.toggle() }
-            }
-
-            dockButton(icon: "eyeglasses", active: appState.isVRMode) {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-                    appState.showQuickMenu = false
-                    appState.showQuickSettings = false
-                    appState.showAddressBar = false
-                    appState.isVRMode = true
-                    showVRControls = true
-                }
-            }
-
-            dockButton(icon: "scope", active: false) { appState.recenter() }
-
-            dockButton(icon: "slider.horizontal.3", active: appState.showQuickSettings) {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-                    appState.showQuickSettings.toggle()
-                    appState.showQuickMenu = false
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.32), lineWidth: 1))
-        .rotation3DEffect(.degrees(5), axis: (x: 1, y: 0, z: 0))
-    }
-
-    private func dockButton(icon: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func dockBtn(_ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(active ? .black : .white)
-                .frame(width: 38, height: 38)
-                .background(active ? Color.white : Color.white.opacity(0.12), in: Circle())
-        }
-        .hoverEffect(.highlight)
+                .font(.system(size: 19, weight: .medium))
+                .foregroundColor(.white.opacity(0.94))
+                .frame(width: 46, height: 42)
+                .contentShape(Rectangle())
+        }.hoverEffect(.highlight)
     }
 }
