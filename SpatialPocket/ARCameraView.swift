@@ -649,6 +649,10 @@ struct SpatialAREngineView: UIViewRepresentable {
             arView.session.delegate = self
             arView.automaticallyConfigureSession = false
             arView.environment.background = .cameraFeed()
+            // ARView draws only the camera feed (windows are UIKit), so skip RealityKit's post-processing cost.
+            arView.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableHDR,
+                                    .disableGroundingShadows, .disablePersonOcclusion,
+                                    .disableCameraGrain, .disableAREnvironmentLighting]
             leftEye.addSubview(arView)
 
             leftDimView.backgroundColor = .black
@@ -710,7 +714,8 @@ struct SpatialAREngineView: UIViewRepresentable {
             recorder.isMicrophoneEnabled = false
             isCapturingVR = true
             recorder.startCapture(handler: { [weak self] sampleBuffer, bufferType, _ in
-                guard let self = self, bufferType == .video, self.appState.isVRMode else { return }
+                // ReplayKit calls this off the main thread: read a plain flag, never @MainActor AppState.
+                guard let self = self, bufferType == .video, self.isCapturingVR else { return }
                 let now = CACurrentMediaTime()
                 if now - self.lastFrameTime < 0.030 || self.isRenderingFrame { return }
                 guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -1071,10 +1076,14 @@ struct SpatialAREngineView: UIViewRepresentable {
         private func placeNodeInFront(_ node: SpatialWindowNode) {
             node.blackOffset = .zero
             if let cam = arView.session.currentFrame?.camera.transform {
-                let right = simd_normalize(SIMD3<Float>(cam.columns.0.x, cam.columns.0.y, cam.columns.0.z))
-                let up = simd_normalize(SIMD3<Float>(cam.columns.1.x, cam.columns.1.y, cam.columns.1.z))
                 let forward = -simd_normalize(SIMD3<Float>(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z))
                 let origin = SIMD3<Float>(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
+                // visionOS-style upright window: world-up + yaw only, ignores phone roll/orientation.
+                let worldUp = SIMD3<Float>(0, 1, 0)
+                let flat = SIMD3<Float>(forward.x, 0, forward.z)
+                let yawFwd = simd_length(flat) > 0.1 ? simd_normalize(flat) : SIMD3<Float>(0, 0, -1)
+                let right = simd_normalize(simd_cross(yawFwd, worldUp))
+                let up = worldUp
 
                 let offset = node.model.isPrimary ? SIMD3<Float>(0, 0, 0) : (right * 0.42 + up * 0.05)
                 node.worldPos = origin + forward * 1.65 + offset
@@ -1302,6 +1311,12 @@ struct SpatialAREngineView: UIViewRepresentable {
             let eyeW = leftStage.bounds.width
             let eyeH = leftStage.bounds.height
 
+            // Per-tick, not per-node: one frame read, one inverse, real device orientation (landscapeLeft/Right/portrait).
+            let curFrame = isBlack ? nil : arView.session.currentFrame
+            let curCamInv = curFrame.map { simd_inverse($0.camera.transform) }
+            let orient = containerView?.window?.windowScene?.interfaceOrientation ?? .landscapeRight
+            let vp = CGSize(width: eyeW, height: eyeH)
+
             for node in nodes.values {
                 let scaleFactor: CGFloat = (appState.isVRMode ? appState.vrScale : 1.0)
                     * node.userScale
@@ -1319,8 +1334,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                     t = CATransform3DScale(t, s, s, 1)
                     node.rootView.layer.transform = t
                 } else {
-                    guard let frame = arView.session.currentFrame else { continue }
-                    let camInv = simd_inverse(frame.camera.transform)
+                    guard let frame = curFrame, let camInv = curCamInv else { continue }
 
                     let hw = node.physicalWidth * 0.5 * Float(scaleFactor)
                     let hh = hw * Float(node.screenHeight / max(node.baseWidth, 1))
@@ -1347,9 +1361,8 @@ struct SpatialAREngineView: UIViewRepresentable {
                     }
                     node.rootView.isHidden = false
 
-                    let vp = CGSize(width: eyeW, height: eyeH)
                     let dst = corners3D.map {
-                        frame.camera.projectPoint($0, orientation: .landscapeRight, viewportSize: vp)
+                        frame.camera.projectPoint($0, orientation: orient, viewportSize: vp)
                     }
 
                     // Hysteresis deadband (0.75pt / 2.2pt) on max corner movement
