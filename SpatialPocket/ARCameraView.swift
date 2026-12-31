@@ -47,10 +47,10 @@ final class HeadRotationTracker {
     }
 }
 
-enum Cinema360Builder {
+@MainActor enum Cinema360Builder {
     static func loadEnvironmentImage() -> UIImage {
         if let d = try? Data(contentsOf: AppState.cinemaCustomURL), let i = UIImage(data: d) { return i }
-        let w = 1024, h = 512
+        let w: CGFloat = 1024, h: CGFloat = 512
         return UIGraphicsImageRenderer(size: CGSize(width: w, height: h)).image { ctx in
             let cg = ctx.cgContext
             let sky = [UIColor(red: 0.05, green: 0.34, blue: 0.68, alpha: 1).cgColor,
@@ -415,7 +415,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         addSubview(leftStage)
 
         arView.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableCameraGrain, .disableHDR, .disableFaceMesh, .disablePersonOcclusion]
-        arView.preferredFramesPerSecond = 60 // Max smooth camera rate
+        // Camera FPS comes from ARWorldTrackingConfiguration.videoFormat (60fps max)
         arView.session.delegate = self
         leftStage.addSubview(arView)
         leftStage.addSubview(blackFloor); blackFloor.isHidden = true
