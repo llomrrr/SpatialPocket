@@ -355,6 +355,7 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         let sc = UIScreen.main.scale
         rootView.frame = CGRect(x: 0, y: 0, width: baseWidth, height: baseHeight)
         rootView.layer.anchorPoint = .zero
+        rootView.layer.position = .zero
         rootView.backgroundColor = .clear
         rootView.clipsToBounds = false
         rootView.isHidden = true
