@@ -3,6 +3,7 @@ import UIKit
 import ARKit
 import RealityKit
 import CoreMotion
+import CoreImage
 import WebKit
 import AVFoundation
 import Photos
@@ -117,7 +118,6 @@ final class FloatingDragPill: UIView {
     }
 }
 
-// Dual-eye friendly local video player (shares ONE AVPlayer across left & right eye!)
 final class SpatialVideoPlayerView: UIView {
     var sharedPlayer: AVPlayer? { didSet { playerLayer.player = sharedPlayer } }
     private let playerLayer = AVPlayerLayer()
@@ -129,7 +129,8 @@ final class SpatialVideoPlayerView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame); backgroundColor = .black
-        playerLayer.videoGravity = .resizeAspect; layer.addSublayer(playerLayer)
+        playerLayer.videoGravity = .resizeAspectFill
+        layer.addSublayer(playerLayer)
         playBtn.setImage(UIImage(systemName: "pause.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .bold)), for: .normal)
         playBtn.tintColor = .white; playBtn.backgroundColor = UIColor(white: 0.12, alpha: 0.72)
         playBtn.layer.cornerRadius = 20
@@ -145,8 +146,8 @@ final class SpatialVideoPlayerView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         playerLayer.frame = bounds
-        playBtn.frame = CGRect(x: 24, y: bounds.height - 60, width: 40, height: 40)
-        slider.frame = CGRect(x: 78, y: bounds.height - 54, width: bounds.width - 140, height: 28)
+        playBtn.frame = CGRect(x: 20, y: bounds.height - 56, width: 40, height: 40)
+        slider.frame = CGRect(x: 72, y: bounds.height - 50, width: max(60, bounds.width - 130), height: 28)
     }
     func load(item: AVPlayerItem) {
         stop()
@@ -210,9 +211,9 @@ func computeHomography(from src: [CGPoint], to dst: [CGPoint]) -> CATransform3D?
     return vals.contains(where: { !$0.isFinite }) ? nil : t
 }
 
-// MARK: - In-Window Primary Settings Overlay (fade in/out without stopping video!)
 struct PrimarySettingsPanel: View {
     @ObservedObject var state: AppState
+    let onOpenURLKeyboard: () -> Void
 
     var body: some View {
         VStack(spacing: 16) {
@@ -244,10 +245,7 @@ struct PrimarySettingsPanel: View {
             }
 
             HStack(spacing: 10) {
-                Button {
-                    state.showAddressBar = true; state.showGlassKeyboard = true
-                    withAnimation(.easeInOut(duration: 0.25)) { state.showPrimarySettings = false }
-                } label: {
+                Button(action: onOpenURLKeyboard) {
                     HStack {
                         Image(systemName: "magnifyingglass")
                         Text("Search or enter URL...").lineLimit(1)
@@ -260,9 +258,7 @@ struct PrimarySettingsPanel: View {
                 }
                 Button {
                     state.isVRMode.toggle()
-                    if state.isVRMode {
-                        withAnimation(.easeInOut(duration: 0.25)) { state.showPrimarySettings = false }
-                    }
+                    if state.isVRMode { withAnimation(.easeInOut(duration: 0.25)) { state.showPrimarySettings = false } }
                 } label: {
                     Label(state.isVRMode ? "Exit VR" : "VR", systemImage: state.isVRMode ? "xmark.circle.fill" : "eyeglasses")
                         .font(.system(size: 14, weight: .bold))
@@ -281,7 +277,6 @@ struct PrimarySettingsPanel: View {
                 Picker("Mode", selection: $state.environmentMode) {
                     ForEach(EnvironmentMode.allCases) { m in Text(m.rawValue).tag(m) }
                 }.pickerStyle(.segmented)
-
                 HStack(spacing: 12) {
                     Label("Camera", systemImage: "camera.aperture").font(.system(size: 13, weight: .medium)).frame(width: 92, alignment: .leading)
                     Slider(value: $state.cameraDim, in: 0.0...0.95)
@@ -292,11 +287,11 @@ struct PrimarySettingsPanel: View {
                 }
                 if state.isVRMode {
                     HStack(spacing: 10) {
-                        Text("IPD").font(.system(size: 12, weight: .semibold)).frame(width: 44, alignment: .leading)
+                        Text("IPD").font(.system(size: 12, weight: .semibold)).frame(width: 34, alignment: .leading)
                         Slider(value: $state.vrIPD, in: -1...1)
-                        Text("Size").font(.system(size: 12, weight: .semibold)).frame(width: 34)
+                        Text("Size").font(.system(size: 12, weight: .semibold)).frame(width: 32)
                         Slider(value: $state.vrZoom, in: 0.65...1.45)
-                        Text("Curve").font(.system(size: 12, weight: .semibold)).frame(width: 42)
+                        Text("Curve").font(.system(size: 12, weight: .semibold)).frame(width: 40)
                         Slider(value: $state.vrLensCurve, in: 0...1)
                     }
                 }
@@ -312,7 +307,7 @@ struct PrimarySettingsPanel: View {
         }
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.76))
+        .background(Color.black.opacity(0.84))
     }
 
     private func appTile(_ title: String, _ icon: String, _ tint: Color, action: @escaping () -> Void) -> some View {
@@ -333,9 +328,10 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     let id: UUID
     let isPrimary: Bool
     var kind: WindowKind
-    let baseWidth: CGFloat
-    let screenHeight: CGFloat
+    var baseWidth: CGFloat
+    var screenHeight: CGFloat
     let barSpaceBelow: CGFloat = 46
+    let keyboardExtraHeight: CGFloat = 250
     var baseHeight: CGFloat { screenHeight + barSpaceBelow }
 
     var physicalWidth: Float
@@ -349,6 +345,8 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     var isWallSnapped: Bool = false
     var virtualYawOffset: Float = 0
     var virtualPitchOffset: Float = 0
+    var settingsVisible = false
+    var keyboardVisible = false
 
     let rootView = UIView()
     let container = UIView()
@@ -361,18 +359,21 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     var cursorNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
     var galleryHost: UIHostingController<SpatialGalleryView>?
     var settingsHost: UIHostingController<PrimarySettingsPanel>?
+    var keyboardHost: UIHostingController<GlassKeyboardView>?
 
     let dragPill = FloatingDragPill()
     let closeButton = UIButton(type: .system)
-    let gearButton = UIButton(type: .system) // ONLY shown on primary window!
+    let gearButton = UIButton(type: .system)
     let resizeHandle = CornerArcResizeHandle()
 
     var onSelect: ((UUID) -> Void)?
     var onClose: ((UUID) -> Void)?
     var onToggleSettings: (() -> Void)?
+    var onOpenWebKeyboard: ((UUID, String) -> Void)?
     var onMetaUpdate: ((UUID, Bool, Bool, Bool, String?) -> Void)?
 
-    private static let inlineFullscreenShim = """
+    // Blocks native iOS keyboard + blocks native iOS fullscreen hijack!
+    private static let spatialWebShim = """
     (function(){
       if (window.__spFS) return; window.__spFS = true;
       const css = `
@@ -393,18 +394,51 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         v.webkitEnterFullscreen = function(){ setFS(true); };
         v.webkitEnterFullScreen = function(){ setFS(true); };
       }
-      function scanVideos(){ document.querySelectorAll('video').forEach(forceInline); }
-      function post(m){ try{ window.webkit.messageHandlers.spatialFullscreen.postMessage(m); }catch(e){} }
+      function isTextInput(el){
+        if (!el) return false;
+        const tag = (el.tagName || '').toLowerCase();
+        if (tag === 'textarea') return true;
+        if (el.isContentEditable) return true;
+        if (tag === 'input') {
+          const t = (el.type || 'text').toLowerCase();
+          return ['text','search','url','email','password','tel','number'].includes(t);
+        }
+        return false;
+      }
+      function interceptInput(el){
+        if (!isTextInput(el)) return;
+        el.setAttribute('inputmode', 'none'); // prevents iOS native keyboard from appearing!
+        window.__spActiveInput = el;
+        try { window.webkit.messageHandlers.spatialKeyboard.postMessage({action:'open', text: el.value || ''}); } catch(e){}
+      }
+      function scanAll(){
+        document.querySelectorAll('video').forEach(forceInline);
+        document.querySelectorAll('input, textarea, [contenteditable="true"]').forEach(el => {
+          if (isTextInput(el) && el.getAttribute('inputmode') !== 'none') el.setAttribute('inputmode', 'none');
+        });
+      }
+      function postFS(m){ try{ window.webkit.messageHandlers.spatialFullscreen.postMessage(m); }catch(e){} }
       function setFS(on){
-        injectCSS(); scanVideos();
+        injectCSS(); scanAll();
         document.documentElement.classList.toggle('sp-fs', on);
         window.dispatchEvent(new Event('resize'));
-        post(on ? 'enter' : 'exit');
+        postFS(on ? 'enter' : 'exit');
       }
       function toggleFS(){ setFS(!document.documentElement.classList.contains('sp-fs')); }
-      injectCSS(); scanVideos();
-      document.addEventListener('DOMContentLoaded', () => { injectCSS(); scanVideos(); });
-      new MutationObserver(scanVideos).observe(document.documentElement, { childList: true, subtree: true });
+
+      injectCSS(); scanAll();
+      document.addEventListener('DOMContentLoaded', () => { injectCSS(); scanAll(); });
+      new MutationObserver(scanAll).observe(document.documentElement, { childList: true, subtree: true });
+
+      document.addEventListener('focusin', function(e){
+        if (isTextInput(e.target)) { interceptInput(e.target); e.target.blur(); }
+      }, true);
+      document.addEventListener('click', function(e){
+        const btn = e.target && e.target.closest && e.target.closest('.ytp-fullscreen-button, [aria-label*="Full screen" i], [title*="Full screen" i], [aria-label*="Exit full screen" i]');
+        if (btn) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); toggleFS(); return; }
+        if (isTextInput(e.target)) { e.preventDefault(); interceptInput(e.target); e.target.blur(); }
+      }, true);
+
       Object.defineProperty(document,'fullscreenEnabled',{get:()=>true, configurable:true});
       Object.defineProperty(document,'webkitFullscreenEnabled',{get:()=>true, configurable:true});
       Object.defineProperty(document,'fullscreenElement',{get:()=>document.documentElement.classList.contains('sp-fs')?document.documentElement:null, configurable:true});
@@ -416,17 +450,11 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
       }
       document.exitFullscreen = function(){ setFS(false); return Promise.resolve(); };
       document.webkitExitFullscreen = function(){ setFS(false); };
-      document.addEventListener('click', function(e){
-        const btn = e.target && e.target.closest && e.target.closest('.ytp-fullscreen-button, [aria-label*="Full screen" i], [title*="Full screen" i], [aria-label*="Exit full screen" i]');
-        if (btn) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); toggleFS(); }
-      }, true);
     })();
     """
 
     init(item: SpatialWindowItem, state: AppState) {
-        self.id = item.id
-        self.isPrimary = item.isPrimary
-        self.kind = item.kind
+        self.id = item.id; self.isPrimary = item.isPrimary; self.kind = item.kind
         let isPortrait = (item.kind == .instagram)
         self.baseWidth = isPortrait ? 500 : 960
         self.screenHeight = isPortrait ? 888 : 540
@@ -439,7 +467,7 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.preferences.isElementFullscreenEnabled = false
         let ucc = WKUserContentController()
-        ucc.addUserScript(WKUserScript(source: Self.inlineFullscreenShim, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        ucc.addUserScript(WKUserScript(source: Self.spatialWebShim, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         cfg.userContentController = ucc
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: baseWidth, height: screenHeight), configuration: cfg)
@@ -454,90 +482,183 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         super.init()
 
         ucc.add(self, name: "spatialFullscreen")
+        ucc.add(self, name: "spatialKeyboard")
         wv.navigationDelegate = self; wv.uiDelegate = self
 
-        let sc = UIScreen.main.scale
-        rootView.frame = CGRect(x: 0, y: 0, width: baseWidth, height: baseHeight)
         rootView.layer.anchorPoint = .zero
         rootView.layer.position = .zero
         rootView.backgroundColor = .clear; rootView.clipsToBounds = false
-        rootView.isHidden = true; rootView.layer.contentsScale = sc
-        rootView.layer.shadowPath = UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: baseWidth, height: screenHeight), cornerRadius: 30).cgPath
+        rootView.isHidden = true; rootView.layer.contentsScale = UIScreen.main.scale
 
-        container.frame = CGRect(x: 0, y: 0, width: baseWidth, height: screenHeight)
         container.layer.cornerRadius = 30; container.clipsToBounds = true
-        container.backgroundColor = .black; container.layer.contentsScale = sc
+        container.backgroundColor = .black; container.layer.contentsScale = UIScreen.main.scale
 
-        specularBorder.frame = container.bounds
         specularBorder.colors = [UIColor(white: 1, alpha: 0.44).cgColor, UIColor(white: 1, alpha: 0.14).cgColor, UIColor(white: 1, alpha: 0.06).cgColor]
         specularBorder.startPoint = CGPoint(x: 0.5, y: 0); specularBorder.endPoint = CGPoint(x: 0.5, y: 1)
-        specularMask.path = UIBezierPath(roundedRect: container.bounds.insetBy(dx: 0.75, dy: 0.75), cornerRadius: 29.25).cgPath
         specularMask.fillColor = UIColor.clear.cgColor; specularMask.strokeColor = UIColor.white.cgColor; specularMask.lineWidth = 1.5
         specularBorder.mask = specularMask
 
-        webView.frame = container.bounds
-        photoView.frame = container.bounds; photoView.contentMode = .scaleAspectFit; photoView.backgroundColor = .black; photoView.isHidden = true
-        videoView.frame = container.bounds; videoView.isHidden = true
+        photoView.contentMode = .scaleAspectFill; photoView.clipsToBounds = true; photoView.backgroundColor = .black; photoView.isHidden = true
+        videoView.isHidden = true
 
         container.addSubview(webView); container.addSubview(photoView); container.addSubview(videoView)
 
         if item.isPrimary {
-            let host = UIHostingController(rootView: PrimarySettingsPanel(state: state))
-            host.view.frame = container.bounds
-            host.view.backgroundColor = .clear
-            host.view.alpha = 0.0
-            host.view.isUserInteractionEnabled = false
-            container.addSubview(host.view)
-            settingsHost = host
+            let panel = PrimarySettingsPanel(state: state) { [weak state] in
+                guard let s = state else { return }
+                s.keyboardTargetsWebInput = false
+                s.keyboardText = s.urlInput
+                s.showGlassKeyboard = true
+                withAnimation(.easeInOut(duration: 0.2)) { s.showPrimarySettings = false }
+            }
+            let host = UIHostingController(rootView: panel)
+            host.view.backgroundColor = .clear; host.view.alpha = 0.0; host.view.isUserInteractionEnabled = false
+            container.addSubview(host.view); settingsHost = host
         }
 
-        // PS4 floating cursor dot
+        // 3D Floating Glass Keyboard attached RIGHT UNDER the window (moves with room, NOT with face!)
+        let kbBinding = Binding<String>(
+            get: { [weak state] in state?.keyboardText ?? "" },
+            set: { [weak state] val in state?.keyboardText = val }
+        )
+        let kbView = GlassKeyboardView(
+            text: kbBinding,
+            onType: { [weak self, weak state] ch in
+                guard let s = state else { return }
+                s.keyboardText.append(ch)
+                if s.keyboardTargetsWebInput { self?.pushInputValueToWeb(s.keyboardText) }
+            },
+            onBackspace: { [weak self, weak state] in
+                guard let s = state, !s.keyboardText.isEmpty else { return }
+                s.keyboardText.removeLast()
+                if s.keyboardTargetsWebInput { self?.pushInputValueToWeb(s.keyboardText) }
+            },
+            onClear: { [weak self, weak state] in
+                guard let s = state else { return }
+                s.keyboardText = ""
+                if s.keyboardTargetsWebInput { self?.pushInputValueToWeb("") }
+            },
+            onGo: { [weak self, weak state] in
+                guard let s = state else { return }
+                if s.keyboardTargetsWebInput {
+                    self?.submitWebInput()
+                    s.showGlassKeyboard = false
+                } else {
+                    s.navigateActive(to: s.keyboardText)
+                }
+            },
+            onClose: { [weak state] in state?.showGlassKeyboard = false }
+        )
+        let kbHost = UIHostingController(rootView: kbView)
+        kbHost.view.backgroundColor = .clear
+        kbHost.view.isHidden = true
+        rootView.addSubview(kbHost.view)
+        keyboardHost = kbHost
+
         cursorDot.frame = CGRect(x: 0, y: 0, width: 18, height: 18)
         cursorDot.backgroundColor = UIColor(white: 1, alpha: 0.92)
-        cursorDot.layer.cornerRadius = 9
-        cursorDot.layer.borderWidth = 2
-        cursorDot.layer.borderColor = UIColor.systemCyan.cgColor
-        cursorDot.isUserInteractionEnabled = false
-        cursorDot.isHidden = true
+        cursorDot.layer.cornerRadius = 9; cursorDot.layer.borderWidth = 2; cursorDot.layer.borderColor = UIColor.systemCyan.cgColor
+        cursorDot.isUserInteractionEnabled = false; cursorDot.isHidden = true
         container.addSubview(cursorDot)
 
-        resizeHandle.frame = CGRect(x: baseWidth - 78, y: screenHeight - 78, width: 78, height: 78)
         container.addSubview(resizeHandle)
         container.layer.addSublayer(specularBorder)
 
-        let pillW: CGFloat = isPortrait ? 130 : 190
-        dragPill.frame = CGRect(x: (baseWidth - pillW)*0.5, y: screenHeight + 6, width: pillW, height: 36)
-        closeButton.frame = CGRect(x: dragPill.frame.minX - 48, y: screenHeight + 6, width: 36, height: 36)
         closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)), for: .normal)
         closeButton.tintColor = .white; closeButton.backgroundColor = UIColor(white: 0.16, alpha: 0.72)
-        closeButton.layer.cornerRadius = 18; closeButton.layer.borderWidth = 0.7
-        closeButton.layer.borderColor = UIColor(white: 1, alpha: 0.28).cgColor
+        closeButton.layer.cornerRadius = 18; closeButton.layer.borderWidth = 0.7; closeButton.layer.borderColor = UIColor(white: 1, alpha: 0.28).cgColor
         closeButton.addTarget(self, action: #selector(handleClose), for: .touchUpInside)
 
         rootView.addSubview(container); rootView.addSubview(dragPill); rootView.addSubview(closeButton)
-
-        // Small gear button ONLY on primary window right beside X / drag pill
         if item.isPrimary {
-            gearButton.frame = CGRect(x: closeButton.frame.minX - 46, y: screenHeight + 6, width: 36, height: 36)
             gearButton.setImage(UIImage(systemName: "gearshape.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)), for: .normal)
             gearButton.tintColor = .white; gearButton.backgroundColor = UIColor(white: 0.16, alpha: 0.72)
-            gearButton.layer.cornerRadius = 18; gearButton.layer.borderWidth = 0.7
-            gearButton.layer.borderColor = UIColor(white: 1, alpha: 0.28).cgColor
+            gearButton.layer.cornerRadius = 18; gearButton.layer.borderWidth = 0.7; gearButton.layer.borderColor = UIColor(white: 1, alpha: 0.28).cgColor
             gearButton.addTarget(self, action: #selector(handleGear), for: .touchUpInside)
             rootView.addSubview(gearButton)
         }
 
+        relayoutInternal()
         loadIfNeeded(item: item, state: state)
     }
 
-    deinit { videoView.stop(); webView.configuration.userContentController.removeScriptMessageHandler(forName: "spatialFullscreen") }
+    deinit {
+        videoView.stop()
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "spatialFullscreen")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "spatialKeyboard")
+    }
+
+    func relayoutInternal() {
+        rootView.bounds = CGRect(x: 0, y: 0, width: baseWidth, height: baseHeight)
+        rootView.layer.shadowPath = UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: baseWidth, height: screenHeight), cornerRadius: 30).cgPath
+        container.frame = CGRect(x: 0, y: 0, width: baseWidth, height: screenHeight)
+        specularBorder.frame = container.bounds
+        specularMask.path = UIBezierPath(roundedRect: container.bounds.insetBy(dx: 0.75, dy: 0.75), cornerRadius: 29.25).cgPath
+        webView.frame = container.bounds
+        photoView.frame = container.bounds
+        videoView.frame = container.bounds
+        galleryHost?.view.frame = container.bounds
+        settingsHost?.view.frame = container.bounds
+        resizeHandle.frame = CGRect(x: baseWidth - 78, y: screenHeight - 78, width: 78, height: 78)
+
+        let pillW = min(190, max(100, baseWidth * 0.34))
+        dragPill.frame = CGRect(x: (baseWidth - pillW)*0.5, y: screenHeight + 6, width: pillW, height: 36)
+        closeButton.frame = CGRect(x: dragPill.frame.minX - 48, y: screenHeight + 6, width: 36, height: 36)
+        if isPrimary { gearButton.frame = CGRect(x: closeButton.frame.minX - 46, y: screenHeight + 6, width: 36, height: 36) }
+
+        let kbW = max(580, min(680, baseWidth))
+        keyboardHost?.view.frame = CGRect(x: (baseWidth - kbW)*0.5, y: screenHeight + 52, width: kbW, height: keyboardExtraHeight)
+    }
+
+    func applyMediaAspect(pixelW: Int, pixelH: Int) {
+        guard pixelW > 0, pixelH > 0 else { return }
+        let ratio = CGFloat(pixelH) / CGFloat(pixelW)
+        if ratio > 1.05 {
+            // Portrait (e.g., 9:16 Reels/TikTok)
+            baseWidth = 540
+            screenHeight = min(980, max(540, 540 * ratio))
+            physicalWidth = 0.62
+            physicalHeight = physicalWidth * Float(screenHeight / baseWidth)
+        } else {
+            // Landscape or Square
+            baseWidth = 960
+            screenHeight = min(960, max(360, 960 * ratio))
+            physicalWidth = 1.08
+            physicalHeight = physicalWidth * Float(screenHeight / baseWidth)
+        }
+        preFullscreenWidth = physicalWidth
+        relayoutInternal()
+    }
+
+    private func pushInputValueToWeb(_ val: String) {
+        let escaped = val.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n")
+        webView.evaluateJavaScript("var el=window.__spActiveInput; if(el){ var s=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')?.set; if(s){s.call(el,\"\(escaped)\");}else{el.value=\"\(escaped)\";} el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); }")
+    }
+
+    private func submitWebInput() {
+        webView.evaluateJavaScript("var el=window.__spActiveInput; if(el){ if(el.form){ el.form.submit(); } else { el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,which:13,bubbles:true})); el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',keyCode:13,which:13,bubbles:true})); } }")
+    }
 
     func setSettingsVisible(_ visible: Bool) {
+        settingsVisible = visible
         guard let v = settingsHost?.view else { return }
+        // IMPORTANT: block underlying webView touches while Settings is open! (video keeps playing!)
+        webView.isUserInteractionEnabled = !visible
+        galleryHost?.view.isUserInteractionEnabled = !visible
+        videoView.isUserInteractionEnabled = !visible
+        photoView.isUserInteractionEnabled = !visible
+        v.isUserInteractionEnabled = visible
+        container.bringSubviewToFront(v)
+        container.bringSubviewToFront(cursorDot)
         UIView.animate(withDuration: 0.26, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
             v.alpha = visible ? 1.0 : 0.0
         }
-        v.isUserInteractionEnabled = visible
+    }
+
+    func setKeyboardVisible(_ visible: Bool) {
+        keyboardVisible = visible
+        keyboardHost?.view.isHidden = !visible
+        if visible { rootView.bringSubviewToFront(keyboardHost!.view) }
     }
 
     func updateStyle(mode: EnvironmentMode, isActive: Bool, wallSnapped: Bool) {
@@ -561,14 +682,23 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
 
     func clickAtCursor() {
-        let px = Int(cursorNorm.x * baseWidth), py = Int(cursorNorm.y * screenHeight)
+        let pt = CGPoint(x: cursorNorm.x * baseWidth, y: cursorNorm.y * screenHeight)
+        if settingsVisible, let sv = settingsHost?.view {
+            // Forward PS4 click to Settings overlay controls instead of underlying webView!
+            if let hit = sv.hitTest(pt, with: nil) {
+                if let btn = hit as? UIControl { btn.sendActions(for: .touchUpInside) }
+                else { hit.superview.flatMap { $0 as? UIControl }?.sendActions(for: .touchUpInside) }
+            }
+            return
+        }
         if !webView.isHidden {
-            webView.evaluateJavaScript("var el=document.elementFromPoint(\(px),\(py)); if(el){el.click(); if(el.focus) el.focus();}")
+            let px = Int(pt.x), py = Int(pt.y)
+            webView.evaluateJavaScript("var el=document.elementFromPoint(\(px),\(py)); if(el){el.click();}")
         }
     }
 
     func scrollBy(dx: CGFloat, dy: CGFloat) {
-        if !webView.isHidden {
+        if !settingsVisible && !webView.isHidden {
             webView.evaluateJavaScript("window.scrollBy(\(Int(dx)),\(Int(dy)));")
         }
     }
@@ -592,14 +722,16 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         case .photo:
             photoView.isHidden = false
             if let aid = item.localAssetID, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [aid], options: nil).firstObject {
+                applyMediaAspect(pixelW: asset.pixelWidth, pixelH: asset.pixelHeight)
                 let opts = PHImageRequestOptions(); opts.isNetworkAccessAllowed = true; opts.deliveryMode = .highQualityFormat
-                PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 1400, height: 1000), contentMode: .aspectFit, options: opts) { [weak self] img, _ in
+                PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 1400, height: 1400), contentMode: .aspectFill, options: opts) { [weak self] img, _ in
                     self?.photoView.image = img
                 }
             }
         case .video:
             videoView.isHidden = false
             if let aid = item.localAssetID, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [aid], options: nil).firstObject {
+                applyMediaAspect(pixelW: asset.pixelWidth, pixelH: asset.pixelHeight)
                 let opts = PHVideoRequestOptions(); opts.isNetworkAccessAllowed = true
                 PHImageManager.default().requestPlayerItem(forVideo: asset, options: opts) { [weak self] pItem, _ in
                     guard let pItem = pItem else { return }
@@ -616,17 +748,22 @@ final class SpatialWindowNode: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     @objc private func handleGear() { onToggleSettings?() }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "spatialFullscreen", let action = message.body as? String else { return }
-        if action == "enter" && !isVideoFullscreen {
-            isVideoFullscreen = true; preFullscreenWidth = physicalWidth
-            physicalWidth = min(2.4, physicalWidth * 1.50)
-            physicalHeight = physicalWidth * (Float(screenHeight) / Float(baseWidth))
-        } else if action == "exit" && isVideoFullscreen {
-            isVideoFullscreen = false
-            physicalWidth = preFullscreenWidth
-            physicalHeight = physicalWidth * (Float(screenHeight) / Float(baseWidth))
+        if message.name == "spatialFullscreen", let action = message.body as? String {
+            if action == "enter" && !isVideoFullscreen {
+                isVideoFullscreen = true; preFullscreenWidth = physicalWidth
+                physicalWidth = min(2.4, physicalWidth * 1.50)
+                physicalHeight = physicalWidth * (Float(screenHeight) / Float(baseWidth))
+            } else if action == "exit" && isVideoFullscreen {
+                isVideoFullscreen = false
+                physicalWidth = preFullscreenWidth
+                physicalHeight = physicalWidth * (Float(screenHeight) / Float(baseWidth))
+            }
+        } else if message.name == "spatialKeyboard", let dict = message.body as? [String: Any] {
+            let txt = dict["text"] as? String ?? ""
+            onOpenWebKeyboard?(id, txt)
         }
     }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         decisionHandler(URLPolicy.isAllowed(navigationAction.request.url) ? .allow : .cancel)
     }
@@ -656,15 +793,18 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
     private let blackGlowFloor = SoftWhiteFloorGlowView()
     private let leftStage = UIView()
     private let rightStage = UIView()
+    private let rightCameraBG = UIImageView()
+    private let rightGlowFloor = SoftWhiteFloorGlowView()
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
-    // REAL synced right-eye video/web view (fixes black video box in VR!)
+    // Right-eye web/video/photo mirror at EXACT same 960x540 scale as left eye!
+    private let rightMirrorRoot = UIView()
     private let rightMirrorWeb = WKWebView(frame: .zero)
     private let rightMirrorVideo = SpatialVideoPlayerView()
     private let rightMirrorPhoto = UIImageView()
     private var lastSyncedURL: String = ""
     private var vrSyncTick = 0
 
-    // Improved smooth optical lens vignette for VR
     private let leftLensMask = CAShapeLayer()
     private let rightLensMask = CAShapeLayer()
     private let leftLensGlow = CAGradientLayer()
@@ -677,6 +817,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
     private var lastMode: EnvironmentMode = .ar
     private var lastRecenter = 0, lastVRRecenter = 0, lastBack = 0, lastForward = 0, lastReload = 0
     private var lastShowSettings = false
+    private var lastShowKeyboard = false
     private var arRunning = false
     private var dragNodeID: UUID?
     private var resizeNodeID: UUID?
@@ -686,7 +827,6 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
     private var vrIPD: Double = 0
     private var vrZoom: Double = 1.0
     private var vrLensCurve: Double = 0.42
-    private var gcConnected = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -705,32 +845,37 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         blackGlowFloor.isHidden = true
         leftStage.addSubview(blackGlowFloor)
 
-        // Setup right-eye mirror container
+        // Right-eye background (real camera frame in AR mode, matching white glow floor in Black mode)
+        rightCameraBG.contentMode = .scaleAspectFill; rightCameraBG.clipsToBounds = true; rightCameraBG.backgroundColor = .black
+        rightStage.addSubview(rightCameraBG)
+        rightGlowFloor.isHidden = true
+        rightStage.addSubview(rightGlowFloor)
+
+        // Right-eye mirror root with anchorPoint = .zero & position = .zero matching left eye!
+        rightMirrorRoot.layer.anchorPoint = .zero
+        rightMirrorRoot.layer.position = .zero
+        rightMirrorRoot.backgroundColor = .clear
+        rightMirrorRoot.layer.cornerRadius = 30; rightMirrorRoot.clipsToBounds = true
         rightMirrorWeb.isUserInteractionEnabled = false
         rightMirrorWeb.isOpaque = true; rightMirrorWeb.backgroundColor = .black
-        rightMirrorWeb.layer.cornerRadius = 24; rightMirrorWeb.clipsToBounds = true
         rightMirrorWeb.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
         rightMirrorWeb.isHidden = true
-        rightMirrorVideo.layer.cornerRadius = 24; rightMirrorVideo.clipsToBounds = true; rightMirrorVideo.isHidden = true
-        rightMirrorPhoto.contentMode = .scaleAspectFit; rightMirrorPhoto.backgroundColor = .black
-        rightMirrorPhoto.layer.cornerRadius = 24; rightMirrorPhoto.clipsToBounds = true; rightMirrorPhoto.isHidden = true
-        rightStage.addSubview(rightMirrorWeb); rightStage.addSubview(rightMirrorVideo); rightStage.addSubview(rightMirrorPhoto)
+        rightMirrorVideo.isHidden = true
+        rightMirrorPhoto.contentMode = .scaleAspectFill; rightMirrorPhoto.clipsToBounds = true; rightMirrorPhoto.isHidden = true
+        rightMirrorRoot.addSubview(rightMirrorWeb); rightMirrorRoot.addSubview(rightMirrorVideo); rightMirrorRoot.addSubview(rightMirrorPhoto)
+        rightStage.addSubview(rightMirrorRoot)
 
         [leftLensMask, rightLensMask].forEach {
-            $0.fillRule = .evenOdd; $0.fillColor = UIColor.black.cgColor; $0.isHidden = true
-            layer.addSublayer($0)
+            $0.fillRule = .evenOdd; $0.fillColor = UIColor.black.cgColor; $0.isHidden = true; layer.addSublayer($0)
         }
         [leftLensGlow, rightLensGlow].forEach {
             $0.type = .radial
             $0.colors = [UIColor.clear.cgColor, UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.65).cgColor]
-            $0.locations = [0.0, 0.72, 1.0]
-            $0.startPoint = CGPoint(x: 0.5, y: 0.5); $0.endPoint = CGPoint(x: 1, y: 1)
-            $0.isHidden = true
-            layer.addSublayer($0)
+            $0.locations = [0.0, 0.72, 1.0]; $0.startPoint = CGPoint(x: 0.5, y: 0.5); $0.endPoint = CGPoint(x: 1, y: 1)
+            $0.isHidden = true; layer.addSublayer($0)
         }
 
         setupPS4Controller()
-
         let dl = CADisplayLink(target: self, selector: #selector(tick))
         dl.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         dl.add(to: .main, forMode: .common)
@@ -738,23 +883,17 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError() }
-    deinit {
-        displayLink?.invalidate(); arView.session.pause(); headTracker.stop()
-        NotificationCenter.default.removeObserver(self)
-    }
+    deinit { displayLink?.invalidate(); arView.session.pause(); headTracker.stop(); NotificationCenter.default.removeObserver(self) }
 
     private func setupPS4Controller() {
         NotificationCenter.default.addObserver(self, selector: #selector(controllerChanged), name: .GCControllerDidConnect, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(controllerChanged), name: .GCControllerDidDisconnect, object: nil)
         attachControllers()
     }
-
     @objc private func controllerChanged() { attachControllers() }
-
     private func attachControllers() {
         let list = GCController.controllers()
-        gcConnected = !list.isEmpty
-        Task { @MainActor in self.stateRef?.ps4Connected = self.gcConnected }
+        Task { @MainActor in self.stateRef?.ps4Connected = !list.isEmpty }
         guard let gp = list.first?.extendedGamepad else { return }
         gp.buttonA.pressedChangedHandler = { [weak self] _, _, pressed in
             if pressed, let aid = self?.activeNodeID { self?.nodes[aid]?.clickAtCursor() }
@@ -773,8 +912,10 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         gp.buttonX.pressedChangedHandler = { [weak self] _, _, pressed in
             if pressed {
                 Task { @MainActor in
-                    self?.stateRef?.showAddressBar = true
-                    self?.stateRef?.showGlassKeyboard.toggle()
+                    guard let s = self?.stateRef else { return }
+                    s.keyboardTargetsWebInput = false
+                    s.keyboardText = s.urlInput
+                    s.showGlassKeyboard.toggle()
                 }
             }
         }
@@ -784,8 +925,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
     }
 
     private func pollPS4Sticks() {
-        guard let gp = GCController.controllers().first?.extendedGamepad,
-              let aid = activeNodeID, let n = nodes[aid] else { return }
+        guard let gp = GCController.controllers().first?.extendedGamepad, let aid = activeNodeID, let n = nodes[aid] else { return }
         let lx = gp.leftThumbstick.xAxis.value, ly = gp.leftThumbstick.yAxis.value
         if abs(lx) > 0.12 || abs(ly) > 0.12 {
             n.cursorNorm.x = max(0, min(1, n.cursorNorm.x + CGFloat(lx) * 0.018))
@@ -793,9 +933,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
             n.updateCursor(visible: true)
         }
         let rx = gp.rightThumbstick.xAxis.value, ry = gp.rightThumbstick.yAxis.value
-        if abs(rx) > 0.14 || abs(ry) > 0.14 {
-            n.scrollBy(dx: CGFloat(rx) * 18, dy: CGFloat(-ry) * 24)
-        }
+        if abs(rx) > 0.14 || abs(ry) > 0.14 { n.scrollBy(dx: CGFloat(rx) * 18, dy: CGFloat(-ry) * 24) }
     }
 
     override func layoutSubviews() {
@@ -810,14 +948,15 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
             leftLensMask.isHidden = false; rightLensMask.isHidden = false
             leftLensGlow.isHidden = false; rightLensGlow.isHidden = false
         } else {
-            leftStage.frame = bounds
-            rightStage.isHidden = true
+            leftStage.frame = bounds; rightStage.isHidden = true
             leftLensMask.isHidden = true; rightLensMask.isHidden = true
             leftLensGlow.isHidden = true; rightLensGlow.isHidden = true
         }
         arView.frame = leftStage.bounds
         cameraDimOverlay.frame = leftStage.bounds
         blackGlowFloor.frame = leftStage.bounds
+        rightCameraBG.frame = rightStage.bounds
+        rightGlowFloor.frame = rightStage.bounds
     }
 
     private func updateLens(_ mask: CAShapeLayer, _ glow: CAGradientLayer, in rect: CGRect) {
@@ -825,13 +964,11 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         let inset = CGFloat(vrLensCurve) * 22.0
         let cr = CGFloat(vrLensCurve) * 68.0 + 26.0
         p.append(UIBezierPath(roundedRect: rect.insetBy(dx: inset, dy: inset), cornerRadius: cr))
-        mask.path = p.cgPath
-        glow.frame = rect
+        mask.path = p.cgPath; glow.frame = rect
     }
 
     func apply(state: AppState) {
-        stateRef = state
-        activeNodeID = state.activeWindowID
+        stateRef = state; activeNodeID = state.activeWindowID
         cameraDimOverlay.alpha = CGFloat(state.cameraDim)
         let vrChanged = isVRMode != state.isVRMode
         isVRMode = state.isVRMode; vrIPD = state.vrIPD; vrZoom = state.vrZoom; vrLensCurve = state.vrLensCurve
@@ -844,6 +981,10 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         if lastShowSettings != state.showPrimarySettings {
             lastShowSettings = state.showPrimarySettings
             if let p = nodes.values.first(where: { $0.isPrimary }) { p.setSettingsVisible(state.showPrimarySettings) }
+        }
+        if lastShowKeyboard != state.showGlassKeyboard {
+            lastShowKeyboard = state.showGlassKeyboard
+            nodes.values.forEach { $0.setKeyboardVisible($0.id == activeNodeID && state.showGlassKeyboard) }
         }
 
         let validIDs = Set(state.windows.map { $0.id })
@@ -861,6 +1002,15 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
                 n.onSelect = { [weak self] id in Task { @MainActor in self?.stateRef?.selectWindow(id: id) } }
                 n.onClose = { [weak self] id in Task { @MainActor in self?.stateRef?.closeWindow(id: id) } }
                 n.onToggleSettings = { [weak self] in Task { @MainActor in self?.stateRef?.showPrimarySettings.toggle() } }
+                n.onOpenWebKeyboard = { [weak self] wid, txt in
+                    Task { @MainActor in
+                        guard let s = self?.stateRef else { return }
+                        s.activeWindowID = wid
+                        s.keyboardTargetsWebInput = true
+                        s.keyboardText = txt
+                        s.showGlassKeyboard = true
+                    }
+                }
                 n.onMetaUpdate = { [weak self] id, l, b, f, t in Task { @MainActor in self?.stateRef?.updateWindowMeta(id: id, isLoading: l, canGoBack: b, canGoForward: f, title: t) } }
                 let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
                 pan.allowedScrollTypesMask = .continuous; pan.name = item.id.uuidString
@@ -889,9 +1039,13 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
 
     private func syncRightEyeSource() {
         guard isVRMode, let aid = activeNodeID, let n = nodes[aid] else {
-            rightMirrorWeb.isHidden = true; rightMirrorVideo.isHidden = true; rightMirrorPhoto.isHidden = true
-            return
+            rightMirrorWeb.isHidden = true; rightMirrorVideo.isHidden = true; rightMirrorPhoto.isHidden = true; return
         }
+        rightMirrorRoot.bounds = CGRect(x: 0, y: 0, width: n.baseWidth, height: n.screenHeight)
+        rightMirrorWeb.frame = rightMirrorRoot.bounds
+        rightMirrorVideo.frame = rightMirrorRoot.bounds
+        rightMirrorPhoto.frame = rightMirrorRoot.bounds
+
         if n.kind == .video {
             rightMirrorWeb.isHidden = true; rightMirrorPhoto.isHidden = true; rightMirrorVideo.isHidden = false
             rightMirrorVideo.sharedPlayer = n.videoView.sharedPlayer
@@ -902,8 +1056,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
             rightMirrorVideo.isHidden = true; rightMirrorPhoto.isHidden = true; rightMirrorWeb.isHidden = false
             let urlStr = n.webView.url?.absoluteString ?? ""
             if !urlStr.isEmpty && urlStr != lastSyncedURL, let u = URL(string: urlStr) {
-                lastSyncedURL = urlStr
-                rightMirrorWeb.load(URLRequest(url: u))
+                lastSyncedURL = urlStr; rightMirrorWeb.load(URLRequest(url: u))
             }
         }
     }
@@ -911,9 +1064,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
     private func syncRightEyePlayback() {
         guard isVRMode, let aid = activeNodeID, let n = nodes[aid], n.kind != .video && n.kind != .photo else { return }
         if let u = n.webView.url?.absoluteString, !u.isEmpty, u != lastSyncedURL, let url = URL(string: u) {
-            lastSyncedURL = u
-            rightMirrorWeb.load(URLRequest(url: url))
-            return
+            lastSyncedURL = u; rightMirrorWeb.load(URLRequest(url: url)); return
         }
         n.webView.evaluateJavaScript("var v=document.querySelector('video'); v ? {t:v.currentTime, p:v.paused} : null;") { [weak self] res, _ in
             guard let dict = res as? [String: Any], let lt = dict["t"] as? Double, let paused = dict["p"] as? Bool else { return }
@@ -923,7 +1074,9 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
 
     private func switchMode(_ mode: EnvironmentMode) {
         if mode == .ar {
-            arView.isHidden = false; cameraDimOverlay.isHidden = false; blackGlowFloor.isHidden = true; headTracker.stop()
+            arView.isHidden = false; cameraDimOverlay.isHidden = false; blackGlowFloor.isHidden = true
+            rightCameraBG.isHidden = false; rightGlowFloor.isHidden = true
+            headTracker.stop()
             let cfg = ARWorldTrackingConfiguration()
             cfg.planeDetection = [.horizontal, .vertical]
             if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { cfg.sceneReconstruction = .mesh }
@@ -932,6 +1085,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         } else {
             arView.session.pause(); arRunning = false
             arView.isHidden = true; cameraDimOverlay.isHidden = true; blackGlowFloor.isHidden = false
+            rightCameraBG.isHidden = true; rightGlowFloor.isHidden = false
             nodes.values.forEach { $0.anchor = nil; $0.lastCorners.removeAll() }
             headTracker.start()
         }
@@ -1035,6 +1189,12 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         if lastMode == .ar {
             guard let frame = arView.session.currentFrame else { return }
             let invCam = simd_inverse(frame.camera.transform)
+            if isVRMode && (vrSyncTick % 2 == 0) {
+                let ci = CIImage(cvPixelBuffer: frame.capturedImage)
+                if let cg = ciContext.createCGImage(ci, from: ci.extent) {
+                    rightCameraBG.image = UIImage(cgImage: cg)
+                }
+            }
             for n in nodes.values {
                 if n.anchor == nil && dragNodeID != n.id { placeNodeInFrontOfCamera(n) }
                 let hw = n.physicalWidth * 0.5, hh = n.physicalHeight * 0.5
@@ -1069,6 +1229,7 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
         } else {
             headTracker.update()
             blackGlowFloor.updateOffset(yaw: headTracker.yawOffset, pitch: headTracker.pitchOffset)
+            rightGlowFloor.updateOffset(yaw: headTracker.yawOffset, pitch: headTracker.pitchOffset)
             for n in nodes.values {
                 let dx = CGFloat((n.virtualYawOffset - headTracker.yawOffset) * 520.0)
                 let dy = CGFloat((headTracker.pitchOffset - n.virtualPitchOffset) * 420.0)
@@ -1082,13 +1243,17 @@ final class SpatialAREngineView: UIView, ARSessionDelegate {
             }
         }
 
+        // Right-eye mirrors EXACT SAME transform & baseWidth×screenHeight as left eye!
+        vrSyncTick &+= 1
         if isVRMode, let aid = activeNodeID, let n = nodes[aid] {
-            let rw = rightStage.bounds.width * 0.82 * CGFloat(vrZoom)
-            let rh = rw * (n.screenHeight / n.baseWidth)
-            let frameR = CGRect(x: (rightStage.bounds.width - rw)*0.5 + CGFloat(vrIPD * 18.0),
-                                y: (rightStage.bounds.height - rh)*0.44, width: rw, height: rh)
-            rightMirrorWeb.frame = frameR; rightMirrorVideo.frame = frameR; rightMirrorPhoto.frame = frameR
-            vrSyncTick &+= 1
+            var rt = n.rootView.layer.transform
+            rt.m41 += CGFloat(vrIPD * 18.0)
+            rightMirrorRoot.isHidden = n.rootView.isHidden
+            rightMirrorRoot.bounds = CGRect(x: 0, y: 0, width: n.baseWidth, height: n.screenHeight)
+            rightMirrorWeb.frame = rightMirrorRoot.bounds
+            rightMirrorVideo.frame = rightMirrorRoot.bounds
+            rightMirrorPhoto.frame = rightMirrorRoot.bounds
+            rightMirrorRoot.layer.transform = rt
             if vrSyncTick % 45 == 0 { syncRightEyePlayback() }
         }
     }

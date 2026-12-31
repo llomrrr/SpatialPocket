@@ -34,9 +34,11 @@ final class AppState: ObservableObject {
     @Published var windows: [SpatialWindowItem]
     @Published var activeWindowID: UUID
     @Published var urlInput: String = "https://www.youtube.com"
+    @Published var keyboardText: String = ""
+    @Published var keyboardTargetsWebInput: Bool = false
 
     @Published var environmentMode: EnvironmentMode = .ar
-    @Published var cameraDim: Double = 0.0 // Real-world AR camera brightness dimmer
+    @Published var cameraDim: Double = 0.0
     @Published var brightness: Double = Double(UIScreen.main.brightness)
 
     @Published var isVRMode: Bool = false
@@ -46,9 +48,7 @@ final class AppState: ObservableObject {
     @Published var vrRecenterTrigger: Int = 0
     @Published var recenterTrigger: Int = 0
 
-    // Settings overlay fades INSIDE the primary window without pausing its content
     @Published var showPrimarySettings: Bool = false
-    @Published var showAddressBar: Bool = false
     @Published var showGlassKeyboard: Bool = false
 
     @Published var backTrigger: Int = 0
@@ -128,7 +128,7 @@ final class AppState: ObservableObject {
             windows[idx].urlString = normalized; windows[idx].title = title.capitalized
             windows[idx].kind = kind; windows[idx].navigationToken &+= 1
         }
-        urlInput = normalized; showAddressBar = false; showGlassKeyboard = false; showPrimarySettings = false
+        urlInput = normalized; showGlassKeyboard = false; showPrimarySettings = false
     }
 
     func updateWindowMeta(id: UUID, isLoading: Bool, canGoBack: Bool, canGoForward: Bool, title: String?) {
