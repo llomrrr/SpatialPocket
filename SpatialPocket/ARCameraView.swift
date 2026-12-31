@@ -98,17 +98,20 @@ final class HeadRotationTracker {
         if refRot == nil { refRot = cur }
         guard let r = refRot else { return }
 
-        let fX = Float(-cur.m31), fY = Float(-cur.m32), fZ = Float(-cur.m33)
-        let refFX = Float(-r.m31), refFY = Float(-r.m32), refFZ = Float(-r.m33)
-        let refRX = Float(r.m11), refRY = Float(r.m12), refRZ = Float(r.m13)
-        let refUX = Float(r.m21), refUY = Float(r.m22), refUZ = Float(r.m23)
+        // Camera direction (-device Z) in the gravity frame (Z up). Using only this vector keeps yaw/pitch
+        // correct in landscape left/right and portrait; the old device-X/Y projection swapped/inverted them in landscape.
+        let (yaw, pitch) = Self.yawPitch(cur)
+        let (refYaw, refPitch) = Self.yawPitch(r)
+        var d = refYaw - yaw // turning right = clockwise from above = yaw decreasing -> positive
+        if d > .pi { d -= 2 * .pi }
+        if d < -.pi { d += 2 * .pi }
+        deltaYaw = d
+        deltaPitch = pitch - refPitch // looking up -> positive
+    }
 
-        let dotF = fX * refFX + fY * refFY + fZ * refFZ
-        let dotR = fX * refRX + fY * refRY + fZ * refRZ
-        let dotU = fX * refUX + fY * refUY + fZ * refUZ
-
-        deltaYaw = atan2(dotR, max(0.001, abs(dotF)))
-        deltaPitch = atan2(dotU, max(0.001, sqrt(dotF * dotF + dotR * dotR)))
+    private static func yawPitch(_ m: CMRotationMatrix) -> (Float, Float) {
+        let fx = Float(-m.m31), fy = Float(-m.m32), fz = Float(-m.m33)
+        return (atan2(fy, fx), asin(max(-1, min(1, fz))))
     }
 }
 
@@ -248,7 +251,7 @@ final class PrimarySettingsPanelView: UIView {
         header.spacing = 10
 
         let title = UILabel()
-        title.text = "SpatialPocket Settings"
+        title.text = "DeepIn Settings"
         title.font = .systemFont(ofSize: 22, weight: .bold)
         title.textColor = .white
 
@@ -558,6 +561,63 @@ struct SpatialAREngineView: UIViewRepresentable {
         private var ps4Controller: GCController?
         private var lastButtonTime: TimeInterval = 0
 
+        // Runs at document START so sites detect it: every fullscreen API (desktop requestFullscreen, iPhone
+        // video.webkitEnterFullscreen) becomes "fill this window" inside the page, so the site's own button works.
+        private let fullscreenShimJS = """
+        (function(){
+          if (window.__spFsInit) return;
+          window.__spFsInit = true;
+          var fsEl = null;
+          function post(m){ try { window.webkit.messageHandlers.spatialFS.postMessage(m); } catch(_){} }
+          function fire(el){
+            el.dispatchEvent(new Event('fullscreenchange', {bubbles:true}));
+            el.dispatchEvent(new Event('webkitfullscreenchange', {bubbles:true}));
+          }
+          function addStyle(){
+            if (document.getElementById('sp-fs-style')) return;
+            var st = document.createElement('style');
+            st.id = 'sp-fs-style';
+            st.textContent = 'html.sp-fs, html.sp-fs body { overflow:hidden!important; } .sp-fs-el { position:fixed!important; inset:0!important; width:100vw!important; height:100vh!important; max-width:none!important; max-height:none!important; margin:0!important; transform:none!important; z-index:2147483647!important; background:#000!important; } .sp-fs-el video { left:0!important; top:0!important; width:100%!important; height:100%!important; object-fit:contain!important; }';
+            (document.head || document.documentElement).appendChild(st);
+          }
+          function enter(el){
+            if (!el || fsEl === el) return Promise.resolve();
+            if (fsEl) fsEl.classList.remove('sp-fs-el');
+            addStyle();
+            fsEl = el;
+            el.classList.add('sp-fs-el');
+            document.documentElement.classList.add('sp-fs');
+            post('enter');
+            fire(el);
+            return Promise.resolve();
+          }
+          function exit(){
+            var el = fsEl;
+            if (!el) return Promise.resolve();
+            fsEl = null;
+            el.classList.remove('sp-fs-el');
+            document.documentElement.classList.remove('sp-fs');
+            post('exit');
+            fire(el);
+            return Promise.resolve();
+          }
+          Element.prototype.requestFullscreen = function(){ return enter(this); };
+          Element.prototype.webkitRequestFullscreen = function(){ return enter(this); };
+          Element.prototype.webkitRequestFullScreen = Element.prototype.webkitRequestFullscreen;
+          HTMLVideoElement.prototype.webkitEnterFullscreen = function(){ enter(this.closest('.html5-video-player') || this.parentElement || this); };
+          HTMLVideoElement.prototype.webkitEnterFullScreen = HTMLVideoElement.prototype.webkitEnterFullscreen;
+          HTMLVideoElement.prototype.webkitExitFullscreen = exit;
+          document.exitFullscreen = exit;
+          document.webkitExitFullscreen = exit;
+          document.webkitCancelFullScreen = exit;
+          function getter(name, fn){ try { Object.defineProperty(Document.prototype, name, {get: fn, configurable: true}); } catch(_){} }
+          ['fullscreenElement', 'webkitFullscreenElement', 'webkitCurrentFullScreenElement'].forEach(function(n){ getter(n, function(){ return fsEl; }); });
+          ['fullscreenEnabled', 'webkitFullscreenEnabled'].forEach(function(n){ getter(n, function(){ return true; }); });
+          ['fullscreen', 'webkitIsFullScreen'].forEach(function(n){ getter(n, function(){ return !!fsEl; }); });
+          document.addEventListener('keydown', function(e){ if (e.key === 'Escape') exit(); }, true);
+        })();
+        """
+
         private let injectedJS = """
         (function(){
           if (window.__spInit) return;
@@ -571,19 +631,6 @@ struct SpatialAREngineView: UIViewRepresentable {
           }
           patchVideos();
           new MutationObserver(patchVideos).observe(document.documentElement, {childList:true, subtree:true});
-
-          var st = document.createElement('style');
-          st.textContent = 'html.sp-fs ytd-app, html.sp-fs #player-container-outer { position:fixed!important; inset:0!important; z-index:99999!important; background:#000!important; } html.sp-fs video { width:100vw!important; height:100vh!important; object-fit:contain!important; }';
-          document.head.appendChild(st);
-
-          document.addEventListener('click', function(e){
-            var fsBtn = e.target.closest && e.target.closest('.ytp-fullscreen-button, [aria-label*="Full screen" i], [aria-label*="fullscreen" i]');
-            if (fsBtn) {
-              e.preventDefault(); e.stopPropagation();
-              var isFs = document.documentElement.classList.toggle('sp-fs');
-              window.webkit.messageHandlers.spatialFS.postMessage(isFs ? 'enter' : 'exit');
-            }
-          }, true);
 
           function isEditable(el){
             if (!el) return false;
@@ -1089,6 +1136,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             cfg.allowsInlineMediaPlayback = true
             cfg.mediaTypesRequiringUserActionForPlayback = []
             cfg.preferences.isElementFullscreenEnabled = false
+            cfg.userContentController.addUserScript(WKUserScript(source: fullscreenShimJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             cfg.userContentController.addUserScript(WKUserScript(source: injectedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
             cfg.userContentController.add(self, name: "spatialFS")
             cfg.userContentController.add(self, name: "spatialKeyboard")
@@ -1267,7 +1315,8 @@ struct SpatialAREngineView: UIViewRepresentable {
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             if message.name == "spatialFS", let state = message.body as? String {
-                if let p = nodes.values.first(where: { $0.model.isPrimary }) {
+                // Grow the window that actually went fullscreen (YouTube, Web, any page), not only the primary.
+                if let p = nodes.values.first(where: { $0.webView != nil && $0.webView === message.webView }) {
                     p.isVideoFullscreenExpanded = (state == "enter")
                     p.lastCorners.removeAll()
                 }
@@ -1355,6 +1404,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                     if isScanningQR { cancelPCScan() }
                     else if appState.showSettings { appState.showSettings = false; syncFromState() }
                     else if appState.keyboardVisible { appState.keyboardVisible = false; syncFromState() }
+                    else if active.isVideoFullscreenExpanded { active.webView?.evaluateJavaScript("document.exitFullscreen()", completionHandler: nil) }
                     else { active.webView?.goBack() }
                 } else if pad.buttonA.isPressed {
                     lastButtonTime = now

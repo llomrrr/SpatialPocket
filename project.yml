@@ -5,17 +5,19 @@ options:
     iOS: "16.0"
 settings:
   base:
-    MARKETING_VERSION: "2.4.8"
-    CURRENT_PROJECT_VERSION: "25"
+    MARKETING_VERSION: "5.2"
+    CURRENT_PROJECT_VERSION: "26"
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     TARGETED_DEVICE_FAMILY: "1,2"
     ENABLE_BITCODE: "NO"
     INFOPLIST_KEY_UIUserInterfaceStyle: Dark
+    INFOPLIST_KEY_CFBundleDisplayName: DeepIn
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: "YES"
     INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
     INFOPLIST_KEY_NSCameraUsageDescription: "Camera is required to anchor floating spatial windows in your room."
-    INFOPLIST_KEY_NSLocalNetworkUsageDescription: "SpatialPocket connects to SpatialPocketPC on your Wi-Fi to show your PC screen."
+    INFOPLIST_KEY_NSLocalNetworkUsageDescription: "DeepIn connects to SpatialPocketPC on your Wi-Fi to show your PC screen."
     INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Photo Library access is required to browse and display your photos and videos in the spatial gallery."
     INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: "YES"
 targets:
