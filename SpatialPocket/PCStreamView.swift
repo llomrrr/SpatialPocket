@@ -2,7 +2,7 @@ import UIKit
 import AVFoundation
 import Network
 
-/// Native PC Share viewer: raw H.264 Annex-B from SpatialPocketPC over LAN TCP -> AVSampleBufferDisplayLayer
+/// Native PC Share viewer: raw H.264 Annex-B from the DeepIn PC app over LAN TCP -> AVSampleBufferDisplayLayer
 /// (hardware decode, no copies through CPU images). Broadcast only, no remote control.
 final class PCStreamView: UIView {
     private let statusLabel: UILabel
@@ -100,7 +100,7 @@ final class PCStreamClient {
                 c.send(content: Data((self.token + "\n").utf8), completion: .contentProcessed { _ in })
                 self.receive(on: c)
             case .failed, .waiting:
-                self.retry(c, "Can't reach PC.\nIs SpatialPocketPC running on the same Wi-Fi?")
+                self.retry(c, "Can't reach PC.\nIs DeepIn running on it, on the same Wi-Fi?")
             default:
                 break
             }

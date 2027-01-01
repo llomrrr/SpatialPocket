@@ -13,62 +13,78 @@ import Vision
 
 // MARK: - 4-Corner Homography Solver (True 3D perspective CATransform3D)
 enum HomographySolver {
-    static func computeTransform(width w: CGFloat, height h: CGFloat, dst: [CGPoint]) -> CATransform3D? {
-        guard dst.count == 4, w > 1, h > 1 else { return nil }
-        let src: [CGPoint] = [
-            CGPoint(x: 0, y: 0),
-            CGPoint(x: w, y: 0),
-            CGPoint(x: w, y: h),
-            CGPoint(x: 0, y: h)
-        ]
-
-        var a = Array(repeating: Array(repeating: 0.0, count: 8), count: 8)
-        var b = Array(repeating: 0.0, count: 8)
-
-        for i in 0..<4 {
-            let sx = Double(src[i].x), sy = Double(src[i].y)
-            let dx = Double(dst[i].x), dy = Double(dst[i].y)
-            a[i * 2]     = [sx, sy, 1, 0, 0, 0, -dx * sx, -dx * sy]
-            b[i * 2]     = dx
-            a[i * 2 + 1] = [0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy]
-            b[i * 2 + 1] = dy
-        }
-
-        // Gaussian elimination with partial pivoting
-        for col in 0..<8 {
-            var pivot = col
-            var maxVal = abs(a[col][col])
-            for row in (col + 1)..<8 {
-                let v = abs(a[row][col])
-                if v > maxVal { maxVal = v; pivot = row }
-            }
-            if maxVal < 1e-6 { return nil }
-            if pivot != col {
-                a.swapAt(col, pivot)
-                b.swapAt(col, pivot)
-            }
-            let div = a[col][col]
-            for j in col..<8 { a[col][j] /= div }
-            b[col] /= div
-            for row in 0..<8 where row != col {
-                let f = a[row][col]
-                for j in col..<8 { a[row][j] -= f * a[col][j] }
-                b[row] -= f * b[col]
-            }
-        }
+    /// Exact closed form of rect (0,0,w,h) -> quad. Runs every frame for every window, so it must not allocate.
+    static func computeTransform(width w: CGFloat, height h: CGFloat, quad q: ScreenQuad) -> CATransform3D? {
+        guard w > 1, h > 1 else { return nil }
+        let dx1 = q.tr.x - q.br.x, dy1 = q.tr.y - q.br.y
+        let dx2 = q.bl.x - q.br.x, dy2 = q.bl.y - q.br.y
+        let sx = q.tl.x - q.tr.x + q.br.x - q.bl.x
+        let sy = q.tl.y - q.tr.y + q.br.y - q.bl.y
+        let den = dx1 * dy2 - dx2 * dy1
+        guard abs(den) > 1e-6 else { return nil } // edge-on or collapsed window
+        let g = (sx * dy2 - dx2 * sy) / den
+        let k = (dx1 * sy - sx * dy1) / den
 
         var t = CATransform3DIdentity
-        t.m11 = CGFloat(b[0]); t.m21 = CGFloat(b[1]); t.m41 = CGFloat(b[2])
-        t.m12 = CGFloat(b[3]); t.m22 = CGFloat(b[4]); t.m42 = CGFloat(b[5])
-        t.m14 = CGFloat(b[6]); t.m24 = CGFloat(b[7]); t.m44 = 1.0
+        t.m11 = (q.tr.x - q.tl.x + g * q.tr.x) / w
+        t.m21 = (q.bl.x - q.tl.x + k * q.bl.x) / h
+        t.m41 = q.tl.x
+        t.m12 = (q.tr.y - q.tl.y + g * q.tr.y) / w
+        t.m22 = (q.bl.y - q.tl.y + k * q.bl.y) / h
+        t.m42 = q.tl.y
+        t.m14 = g / w
+        t.m24 = k / h
         return t
+    }
+}
+
+/// One AR frame's camera, prepared once per tick and shared by every window.
+private struct CameraView {
+    let camera: ARCamera
+    let orientation: UIInterfaceOrientation
+    let size: CGSize
+    let origin: SIMD3<Float>
+    private let worldToCamera: simd_float4x4
+
+    init(camera: ARCamera, orientation: UIInterfaceOrientation, size: CGSize) {
+        self.camera = camera
+        self.orientation = orientation
+        self.size = size
+        let t = camera.transform.columns.3
+        origin = SIMD3<Float>(t.x, t.y, t.z)
+        worldToCamera = simd_inverse(camera.transform)
+    }
+
+    /// nil when any corner is behind (or nearly at) the camera.
+    func project(center: SIMD3<Float>, basis: SurfaceBasis, halfWidth: Float, halfHeight: Float) -> ScreenQuad? {
+        let r = basis.right * halfWidth
+        let u = basis.up * halfHeight
+        func corner(_ p: SIMD3<Float>) -> CGPoint? {
+            guard (worldToCamera * SIMD4<Float>(p.x, p.y, p.z, 1)).z <= -0.15 else { return nil }
+            return camera.projectPoint(p, orientation: orientation, viewportSize: size)
+        }
+        guard let tl = corner(center - r + u), let tr = corner(center + r + u),
+              let br = corner(center + r - u), let bl = corner(center - r - u) else { return nil }
+        return ScreenQuad(tl: tl, tr: tr, br: br, bl: bl)
+    }
+
+    /// World direction through a point of the eye's viewport. Uses the same viewport the windows are projected with
+    /// (ARView's own raycast helpers assume the full, unsplit view, which is wrong in VR).
+    func direction(through p: CGPoint) -> SIMD3<Float> {
+        let proj = camera.projectionMatrix(for: orientation, viewportSize: size, zNear: 0.01, zFar: 100)
+        let nx = Float(p.x / size.width) * 2 - 1
+        let ny = 1 - Float(p.y / size.height) * 2
+        let local = SIMD4<Float>((nx + proj.columns.2.x) / proj.columns.0.x, (ny + proj.columns.2.y) / proj.columns.1.y, -1, 0)
+        let world = simd_inverse(camera.viewMatrix(for: orientation)) * local
+        return simd_normalize(SIMD3<Float>(world.x, world.y, world.z))
     }
 }
 
 // MARK: - Orientation-independent head tracker for OLED Black mode
 final class HeadRotationTracker {
     private let motion = CMMotionManager()
-    private var refRot: CMRotationMatrix?
+    private var ref: (yaw: Float, pitch: Float)?
+    private var startedAt: TimeInterval = 0
     private(set) var deltaYaw: Float = 0
     private(set) var deltaPitch: Float = 0
     private var isRunning = false
@@ -76,42 +92,44 @@ final class HeadRotationTracker {
     func start() {
         guard !isRunning, motion.isDeviceMotionAvailable else { return }
         isRunning = true
+        startedAt = ProcessInfo.processInfo.systemUptime
         motion.deviceMotionUpdateInterval = 1.0 / 60.0
         motion.startDeviceMotionUpdates(using: .xArbitraryZVertical)
     }
 
+    /// Leaving Black mode: the next start is centred again.
     func stop() {
+        suspend()
+        recenter()
+    }
+
+    /// App in background: sensor off, but windows stay where they are when it restarts.
+    func suspend() {
+        guard isRunning else { return }
         motion.stopDeviceMotionUpdates()
         isRunning = false
-        refRot = nil
+        ref = nil
     }
 
     func recenter() {
-        refRot = motion.deviceMotion?.attitude.rotationMatrix
+        ref = nil
         deltaYaw = 0
         deltaPitch = 0
     }
 
     func update() {
-        guard let dm = motion.deviceMotion else { return }
-        let cur = dm.attitude.rotationMatrix
-        if refRot == nil { refRot = cur }
-        guard let r = refRot else { return }
-
+        // A sample from before this start belongs to the previous sensor frame.
+        guard let dm = motion.deviceMotion, dm.timestamp >= startedAt else { return }
         // Camera direction (-device Z) in the gravity frame (Z up). Using only this vector keeps yaw/pitch
         // correct in landscape left/right and portrait; the old device-X/Y projection swapped/inverted them in landscape.
-        let (yaw, pitch) = Self.yawPitch(cur)
-        let (refYaw, refPitch) = Self.yawPitch(r)
-        var d = refYaw - yaw // turning right = clockwise from above = yaw decreasing -> positive
-        if d > .pi { d -= 2 * .pi }
-        if d < -.pi { d += 2 * .pi }
-        deltaYaw = d
-        deltaPitch = pitch - refPitch // looking up -> positive
-    }
-
-    private static func yawPitch(_ m: CMRotationMatrix) -> (Float, Float) {
-        let fx = Float(-m.m31), fy = Float(-m.m32), fz = Float(-m.m33)
-        return (atan2(fy, fx), asin(max(-1, min(1, fz))))
+        let m = dm.attitude.rotationMatrix
+        let yaw = atan2(Float(-m.m32), Float(-m.m31))
+        let pitch = asin(max(-1, min(1, Float(-m.m33))))
+        // Every sensor start picks a new arbitrary zero yaw, so the reference is rebuilt from the angles last shown.
+        let r = ref ?? (yaw + deltaYaw, pitch - deltaPitch)
+        ref = r
+        deltaYaw = SurfaceBasis.wrap(r.yaw - yaw) // turning right = clockwise from above = yaw decreasing -> positive
+        deltaPitch = pitch - r.pitch              // looking up -> positive
     }
 }
 
@@ -147,25 +165,17 @@ final class SoftWhiteFloorGlowView: UIView {
 
 // MARK: - Dynamic Optical Dual-Lens Overlay (Curve slider actually bends lenses!)
 final class VRLensOverlayView: UIView {
-    private let maskLayer = CAShapeLayer()
-    private let leftVignette = CAGradientLayer()
-    private let rightVignette = CAGradientLayer()
-    var curveAmount: CGFloat = 0.16 { didSet { setNeedsLayout() } }
+    // The black surround is the shape itself: masking a full-screen view costs an offscreen pass every frame.
+    override class var layerClass: AnyClass { CAShapeLayer.self }
+    var curveAmount: CGFloat = 0.16 { didSet { if curveAmount != oldValue { setNeedsLayout() } } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
-        backgroundColor = .black
-        maskLayer.fillRule = .evenOdd
-        layer.mask = maskLayer
-
-        for v in [leftVignette, rightVignette] {
-            v.type = .radial
-            v.colors = [UIColor.clear.cgColor, UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.52).cgColor]
-            v.locations = [0.0, 0.72, 1.0]
-            v.startPoint = CGPoint(x: 0.5, y: 0.5)
-            v.endPoint = CGPoint(x: 1.0, y: 1.0)
-        }
+        guard let shape = layer as? CAShapeLayer else { return }
+        shape.fillRule = .evenOdd
+        shape.fillColor = UIColor.black.cgColor
+        shape.contentsScale = UIScreen.main.scale
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -183,7 +193,7 @@ final class VRLensOverlayView: UIView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        maskLayer.path = path.cgPath
+        (layer as? CAShapeLayer)?.path = path.cgPath
         CATransaction.commit()
     }
 }
@@ -196,6 +206,7 @@ final class PrimarySettingsPanelView: UIView {
     var onVRScale: ((CGFloat) -> Void)?
     var onVRCurve: ((CGFloat) -> Void)?
     var onVRCamZoom: ((CGFloat) -> Void)?
+    var onScreenCurve: ((CGFloat) -> Void)?
 
     private let envBtn = UIButton(type: .custom)
     private let vrBtn = UIButton(type: .custom)
@@ -205,12 +216,14 @@ final class PrimarySettingsPanelView: UIView {
     private let sizeSlider = UISlider()
     private let curveSlider = UISlider()
     private let camZoomSlider = UISlider()
+    private let screenCurveSlider = UISlider()
 
     private let dimValue = UILabel()
     private let ipdValue = UILabel()
     private let sizeValue = UILabel()
     private let curveValue = UILabel()
     private let camZoomValue = UILabel()
+    private let screenCurveValue = UILabel()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -282,6 +295,8 @@ final class PrimarySettingsPanelView: UIView {
          makePillButton(title: "Instagram", actionId: "instagram"),
          makePillButton(title: "Gallery", actionId: "gallery"),
          makePillButton(title: "Web", actionId: "web"),
+         makePillButton(title: "Spotify", actionId: "spotify"),
+         makePillButton(title: "Gemini", actionId: "gemini"),
          makePillButton(title: "PC Share", actionId: "pc_share")].forEach { row1.addArrangedSubview($0) }
         stack.addArrangedSubview(row1)
 
@@ -302,7 +317,15 @@ final class PrimarySettingsPanelView: UIView {
          makePillButton(title: "Recenter", actionId: "recenter")].forEach { row2.addArrangedSubview($0) }
         stack.addArrangedSubview(row2)
 
-        stack.addArrangedSubview(makeSliderRow(label: "Camera Brightness", slider: dimSlider, valueLabel: dimValue, min: 0, max: 0.95, tag: 1))
+        // Side by side, so every control stays on the panel: the PS4 cursor can't scroll it.
+        let looks = UIStackView(arrangedSubviews: [
+            makeSliderRow(label: "Camera Brightness", slider: dimSlider, valueLabel: dimValue, min: 0, max: 0.95, tag: 1),
+            makeSliderRow(label: "Screen Curve", slider: screenCurveSlider, valueLabel: screenCurveValue, min: 0, max: 1, tag: 6)
+        ])
+        looks.axis = .horizontal
+        looks.spacing = 10
+        looks.distribution = .fillEqually
+        stack.addArrangedSubview(looks)
         stack.addArrangedSubview(makeSliderRow(label: "VR Eye Gap (IPD)", slider: ipdSlider, valueLabel: ipdValue, min: -80, max: 80, tag: 2))
         stack.addArrangedSubview(makeSliderRow(label: "VR Screen Size", slider: sizeSlider, valueLabel: sizeValue, min: 0.55, max: 1.35, tag: 3))
         stack.addArrangedSubview(makeSliderRow(label: "VR Lens Curve", slider: curveSlider, valueLabel: curveValue, min: 0.0, max: 0.45, tag: 4))
@@ -408,6 +431,8 @@ final class PrimarySettingsPanelView: UIView {
         curveValue.text = String(format: "%.2f", state.vrCurve)
         camZoomSlider.value = Float(state.vrCameraZoom)
         camZoomValue.text = String(format: "%.2fx", state.vrCameraZoom)
+        screenCurveSlider.value = Float(state.screenCurve)
+        screenCurveValue.text = "\(Int((state.screenCurve * 100).rounded()))%"
     }
 
     @objc private func handleHover(_ gr: UIHoverGestureRecognizer) {
@@ -440,6 +465,7 @@ final class PrimarySettingsPanelView: UIView {
         case 3: sizeValue.text = String(format: "%.2fx", sender.value); onVRScale?(CGFloat(sender.value))
         case 4: curveValue.text = String(format: "%.2f", sender.value); onVRCurve?(CGFloat(sender.value))
         case 5: camZoomValue.text = String(format: "%.2fx", sender.value); onVRCamZoom?(CGFloat(sender.value))
+        case 6: screenCurveValue.text = "\(Int((sender.value * 100).rounded()))%"; onScreenCurve?(CGFloat(sender.value))
         default: break
         }
     }
@@ -450,7 +476,7 @@ final class PrimarySettingsPanelView: UIView {
             btn.sendActions(for: .touchUpInside)
             return true
         }
-        for s in [dimSlider, ipdSlider, sizeSlider, curveSlider, camZoomSlider] {
+        for s in [dimSlider, screenCurveSlider, ipdSlider, sizeSlider, curveSlider, camZoomSlider] {
             let f = s.convert(s.bounds.insetBy(dx: -8, dy: -20), to: self)
             if f.contains(pt) {
                 let spt = s.convert(pt, from: self)
@@ -461,46 +487,6 @@ final class PrimarySettingsPanelView: UIView {
             }
         }
         return false
-    }
-}
-
-// MARK: - Spatial Window Node (Full 3D World Coordinates + Homography!)
-final class SpatialWindowNode {
-    let model: SpatialWindowModel
-    let rootView = UIView()
-    let screenWrap = UIView()
-    let closeBtn = UIButton(type: .custom)
-    let gearBtn = UIButton(type: .custom)
-    let dragPill = UIView()
-
-    var webView: WKWebView?
-    var galleryHost: UIHostingController<AnyView>?
-    var imageView: UIImageView?
-    var player: AVPlayer?
-    var playerLayer: AVPlayerLayer?
-    var pcView: PCStreamView?
-    var settingsPanel: PrimarySettingsPanelView?
-    var keyboardView: GlassKeyboardView?
-
-    var baseWidth: CGFloat = 960
-    var screenHeight: CGFloat = 540
-    var physicalWidth: Float = 1.45
-    var userScale: CGFloat = 1.0
-    var isVideoFullscreenExpanded = false
-
-    // World placement (AR + OLED Black)
-    var anchor: ARAnchor?
-    var worldPos = SIMD3<Float>(0, 0, -1.65)
-    var rightVec = SIMD3<Float>(1, 0, 0)
-    var upVec = SIMD3<Float>(0, 1, 0)
-    var blackOffset = CGPoint.zero
-
-    // Deadband lock cache (4 corners!)
-    var lastCorners: [CGPoint] = []
-    var isLocked = false
-
-    init(model: SpatialWindowModel) {
-        self.model = model
     }
 }
 
@@ -553,7 +539,29 @@ struct SpatialAREngineView: UIViewRepresentable {
 
         private let headTracker = HeadRotationTracker()
         private var displayLink: CADisplayLink?
+        private var isInBackground = false
         private var nodes: [UUID: SpatialWindowNode] = [:]
+        private var primaryNode: SpatialWindowNode? { nodes.values.first(where: { $0.model.isPrimary }) }
+
+        // One Settings panel and one keyboard: they move to whichever window is primary.
+        private let settingsPanel = PrimarySettingsPanelView(frame: CGRect(x: 0, y: 0, width: 960, height: 540))
+        private let keyboard = GlassKeyboardView(frame: CGRect(x: 0, y: 0, width: 820, height: 300))
+
+        // Inputs of the last eye layout, to skip identical passes
+        private struct EyeLayout: Equatable {
+            let bounds: CGRect
+            let vr: Bool
+            let ipd: CGFloat
+            let curve: CGFloat
+        }
+        private var lastEyeLayout: EyeLayout?
+
+        // Window being dragged: where its centre should be on screen, plus the wall found behind that point
+        private var drag: (id: UUID, point: CGPoint)?
+        private var wall: (point: SIMD3<Float>, normal: SIMD3<Float>)?
+        private var lastWallProbe: TimeInterval = 0
+        private var resizeStart: (scale: CGFloat, distance: CGFloat) = (1, 1)
+        private var tiltsPitch = false
 
         // PS4 cursor moves freely across entire rootView (screen + settings + bar + 3D keyboard)
         private let cursorDot = UIView()
@@ -567,54 +575,122 @@ struct SpatialAREngineView: UIViewRepresentable {
         (function(){
           if (window.__spFsInit) return;
           window.__spFsInit = true;
-          var fsEl = null;
+          // Loose label matches are limited to real buttons: a video titled "Fullscreen ..." carries the same label.
+          var BUTTONS = '.ytp-fullscreen-button, .fullscreen-icon, .player-controls-bottom button[aria-label*="full" i], [aria-label*="Enter full screen" i], [aria-label*="Exit full screen" i], button[aria-label*="fullscreen" i], [role="button"][aria-label*="fullscreen" i]';
+          var CHROME = ['ytm-mobile-topbar-renderer', 'ytm-single-column-watch-next-results-renderer', '#secondary', '#related', 'ytm-pivot-bar-renderer', '.ytp-chrome-top'];
+          var box = null, asked = null, marked = [], changedAt = 0, timer = 0;
+
           function post(m){ try { window.webkit.messageHandlers.spatialFS.postMessage(m); } catch(_){} }
           function fire(el){
+            if (!el || !el.isConnected) el = document;
             el.dispatchEvent(new Event('fullscreenchange', {bubbles:true}));
             el.dispatchEvent(new Event('webkitfullscreenchange', {bubbles:true}));
+            window.dispatchEvent(new Event('resize'));
           }
           function addStyle(){
             if (document.getElementById('sp-fs-style')) return;
+            var full = 'inset:0!important; margin:0!important; padding:0!important; max-width:none!important; max-height:none!important; transform:none!important;';
             var st = document.createElement('style');
             st.id = 'sp-fs-style';
-            st.textContent = 'html.sp-fs, html.sp-fs body { overflow:hidden!important; } .sp-fs-el { position:fixed!important; inset:0!important; width:100vw!important; height:100vh!important; max-width:none!important; max-height:none!important; margin:0!important; transform:none!important; z-index:2147483647!important; background:#000!important; } .sp-fs-el video { left:0!important; top:0!important; width:100%!important; height:100%!important; object-fit:contain!important; }';
+            st.textContent =
+              'html.sp-fs, html.sp-fs body { overflow:hidden!important; background:#000!important; }' +
+              // Everything inherits hidden; only the player opts back in. That covers headers and sidebars we can't name.
+              'html.sp-fs body { visibility:hidden!important; }' +
+              CHROME.map(function(c){ return 'html.sp-fs ' + c + ':not(.sp-fs-up)'; }).join(',') + ' { display:none!important; }' +
+              // A transformed or contained ancestor would trap position:fixed inside itself.
+              '.sp-fs-up, .sp-fs-in { transform:none!important; filter:none!important; perspective:none!important; contain:none!important; container-type:normal!important; will-change:auto!important; clip-path:none!important; overflow:visible!important; }' +
+              '.sp-fs-up { z-index:2147483647!important; opacity:1!important; }' +
+              '.sp-fs-el { position:fixed!important; ' + full + ' width:100vw!important; height:100vh!important; z-index:2147483647!important; background:#000!important; object-fit:contain!important; visibility:visible!important; opacity:1!important; }' +
+              '.sp-fs-el #player, .sp-fs-el .html5-video-player, .sp-fs-el .html5-video-container { position:absolute!important; ' + full + ' width:100%!important; height:100%!important; }' +
+              // No z-index here: the site's own controls must stay on top of the picture, or there's no way out.
+              '.sp-fs-el video { position:fixed!important; ' + full + ' width:100vw!important; height:100vh!important; object-fit:contain!important; background:#000!important; }';
             (document.head || document.documentElement).appendChild(st);
           }
-          function enter(el){
-            if (!el || fsEl === el) return Promise.resolve();
-            if (fsEl) fsEl.classList.remove('sp-fs-el');
+          function mainVideo(scope){
+            var best = null, size = -1;
+            scope.querySelectorAll('video').forEach(function(v){
+              var r = v.getBoundingClientRect(), a = r.width * r.height;
+              if (a > size) { best = v; size = a; }
+            });
+            return best;
+          }
+          // What actually fills the window: the player with its controls, not the bare video and not the whole page.
+          function playerFor(el){
+            var page = el === document.documentElement || el === document.body || el.matches('ytd-app, ytm-app');
+            var v = el.tagName === 'VIDEO' ? el : (page ? mainVideo(el) : null);
+            if (page && !v) return null;
+            var at = v || el;
+            return at.closest('#player-container-id') || at.closest('.html5-video-player')
+              || (v && v.parentElement !== document.body ? v.parentElement : at);
+          }
+          function mark(el, c){ el.classList.add(c); marked.push([el, c]); }
+          function clear(){ marked.forEach(function(m){ m[0].classList.remove(m[1]); }); marked = []; }
+          function style(){
+            var p, v = mainVideo(box);
             addStyle();
-            fsEl = el;
-            el.classList.add('sp-fs-el');
-            document.documentElement.classList.add('sp-fs');
+            mark(box, 'sp-fs-el');
+            for (p = box.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) mark(p, 'sp-fs-up');
+            for (p = v && v.parentElement; p && p !== box; p = p.parentElement) mark(p, 'sp-fs-in');
+            mark(document.documentElement, 'sp-fs');
+          }
+          function enter(el){
+            if (!el || asked) return Promise.resolve();
+            asked = el;
+            changedAt = Date.now();
+            box = playerFor(el);
+            if (box) {
+              style();
+              // The player can be thrown away under us (navigation inside the site): never leave a black page behind.
+              timer = setInterval(function(){ if (!box.isConnected || !(box.tagName === 'VIDEO' || box.querySelector('video'))) exit(); }, 1000);
+            }
             post('enter');
             fire(el);
             return Promise.resolve();
           }
           function exit(){
-            var el = fsEl;
+            var el = asked;
             if (!el) return Promise.resolve();
-            fsEl = null;
-            el.classList.remove('sp-fs-el');
-            document.documentElement.classList.remove('sp-fs');
+            asked = null; box = null;
+            changedAt = Date.now();
+            clearInterval(timer);
+            clear();
             post('exit');
             fire(el);
             return Promise.resolve();
           }
+
           Element.prototype.requestFullscreen = function(){ return enter(this); };
-          Element.prototype.webkitRequestFullscreen = function(){ return enter(this); };
-          Element.prototype.webkitRequestFullScreen = Element.prototype.webkitRequestFullscreen;
-          HTMLVideoElement.prototype.webkitEnterFullscreen = function(){ enter(this.closest('.html5-video-player') || this.parentElement || this); };
+          Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;
+          Element.prototype.webkitRequestFullScreen = Element.prototype.requestFullscreen;
+          // iPhone's video-only API has no "exit" button of its own here, so a second call means leave.
+          HTMLVideoElement.prototype.webkitEnterFullscreen = function(){
+            if (asked) { if (Date.now() - changedAt > 500) exit(); return; }
+            enter(this);
+            this.dispatchEvent(new Event('webkitbeginfullscreen', {bubbles:true}));
+          };
           HTMLVideoElement.prototype.webkitEnterFullScreen = HTMLVideoElement.prototype.webkitEnterFullscreen;
           HTMLVideoElement.prototype.webkitExitFullscreen = exit;
+          HTMLVideoElement.prototype.webkitExitFullScreen = exit;
           document.exitFullscreen = exit;
           document.webkitExitFullscreen = exit;
           document.webkitCancelFullScreen = exit;
-          function getter(name, fn){ try { Object.defineProperty(Document.prototype, name, {get: fn, configurable: true}); } catch(_){} }
-          ['fullscreenElement', 'webkitFullscreenElement', 'webkitCurrentFullScreenElement'].forEach(function(n){ getter(n, function(){ return fsEl; }); });
-          ['fullscreenEnabled', 'webkitFullscreenEnabled'].forEach(function(n){ getter(n, function(){ return true; }); });
-          ['fullscreen', 'webkitIsFullScreen'].forEach(function(n){ getter(n, function(){ return !!fsEl; }); });
+          function getter(proto, name, fn){ try { Object.defineProperty(proto, name, {get: fn, configurable: true}); } catch(_){} }
+          ['fullscreenElement', 'webkitFullscreenElement', 'webkitCurrentFullScreenElement'].forEach(function(n){ getter(Document.prototype, n, function(){ return asked; }); });
+          ['fullscreenEnabled', 'webkitFullscreenEnabled'].forEach(function(n){ getter(Document.prototype, n, function(){ return true; }); });
+          ['fullscreen', 'webkitIsFullScreen'].forEach(function(n){ getter(Document.prototype, n, function(){ return !!asked; }); });
+          getter(HTMLVideoElement.prototype, 'webkitDisplayingFullscreen', function(){ return asked === this; });
+
+          // Fallback: if the site's own button did nothing through the APIs above, switch for it.
+          document.addEventListener('click', function(e){
+            var b = e.target && e.target.closest && e.target.closest(BUTTONS);
+            if (!b || b.querySelector('video')) return;
+            setTimeout(function(){
+              if (Date.now() - changedAt < 700) return;
+              if (asked) exit(); else { var v = mainVideo(document); if (v) enter(v); }
+            }, 120);
+          }, true);
           document.addEventListener('keydown', function(e){ if (e.key === 'Escape') exit(); }, true);
+          window.addEventListener('popstate', exit);
         })();
         """
 
@@ -622,12 +698,17 @@ struct SpatialAREngineView: UIViewRepresentable {
         (function(){
           if (window.__spInit) return;
           window.__spInit = true;
+          // Live collection + patch-once: YouTube mutates its page constantly, so this must cost nothing when no video is new.
+          var videos = document.getElementsByTagName('video');
           function patchVideos(){
-            document.querySelectorAll('video').forEach(function(v){
+            for (var i = 0; i < videos.length; i++) {
+              var v = videos[i];
+              if (v.__spInline) continue;
+              v.__spInline = true;
               v.setAttribute('playsinline','');
               v.setAttribute('webkit-playsinline','');
               v.playsInline = true;
-            });
+            }
           }
           patchVideos();
           new MutationObserver(patchVideos).observe(document.documentElement, {childList:true, subtree:true});
@@ -675,7 +756,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                 setter.call(el, v.slice(0, -1));
                 el.dispatchEvent(new Event('input', {bubbles:true}));
               }
-            }
+            } else { document.execCommand('delete'); } // rich editors such as Gemini's prompt box
           };
           window.__spSubmit = function(){
             var el = window.__spActiveInput || document.activeElement;
@@ -706,7 +787,6 @@ struct SpatialAREngineView: UIViewRepresentable {
             leftEye.clipsToBounds = true
             host.addSubview(leftEye)
 
-            arView.session.delegate = self
             arView.automaticallyConfigureSession = false
             arView.environment.background = .cameraFeed()
             // ARView draws only the camera feed (windows are UIKit), so skip RealityKit's post-processing cost.
@@ -761,18 +841,100 @@ struct SpatialAREngineView: UIViewRepresentable {
             cursorDot.layer.shadowRadius = 8
             cursorDot.layer.shadowOpacity = 0.9
             cursorDot.layer.shadowOffset = .zero
+            cursorDot.layer.shadowPath = UIBezierPath(ovalIn: cursorDot.bounds).cgPath
             cursorDot.isUserInteractionEnabled = false
             cursorDot.isHidden = true
             leftEye.addSubview(cursorDot)
 
+            setupPrimaryChrome()
             startAR()
-            layoutEyes()
             syncFromState()
 
-            let link = CADisplayLink(target: self, selector: #selector(onTick))
+            let proxy = DisplayLinkProxy { [weak self] in
+                self?.onTick()
+                return self != nil
+            }
+            let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.fire(_:)))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
             link.add(to: .main, forMode: .common)
             displayLink = link
+
+            NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+                .sink { [weak self] _ in self?.enterBackground() }.store(in: &cancellables)
+            NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+                .sink { [weak self] _ in self?.leaveBackground() }.store(in: &cancellables)
+        }
+
+        /// ARKit interrupts and resumes its own session; everything else we run is stopped here.
+        private func enterBackground() {
+            isInBackground = true
+            displayLink?.isPaused = true
+            headTracker.suspend()
+            stopVRCaptureIfNeeded()
+        }
+
+        private func leaveBackground() {
+            guard isInBackground else { return } // also fires after alerts and Control Center
+            isInBackground = false
+            displayLink?.isPaused = false
+            syncFromState()
+        }
+
+        private func setupPrimaryChrome() {
+            settingsPanel.alpha = 0
+            settingsPanel.isHidden = true
+            settingsPanel.onAction = { [weak self] act in self?.handleSettingsAction(act) }
+            settingsPanel.onCameraDim = { [weak self] v in self?.appState.cameraDim = v; self?.syncFromState() }
+            settingsPanel.onVRIPD = { [weak self] v in self?.appState.vrIPD = v; self?.layoutEyes() }
+            settingsPanel.onVRScale = { [weak self] v in self?.appState.vrScale = v }
+            settingsPanel.onVRCurve = { [weak self] v in self?.appState.vrCurve = v; self?.layoutEyes() }
+            settingsPanel.onVRCamZoom = { [weak self] v in self?.appState.vrCameraZoom = v }
+            settingsPanel.onScreenCurve = { [weak self] v in
+                guard let self = self else { return }
+                self.appState.screenCurve = v
+                for node in self.nodes.values { node.applyCurve(v, keyboardFrame: self.keyboardFrame(on: node)) }
+            }
+
+            keyboard.alpha = 0
+            keyboard.isHidden = true
+            keyboard.onType = { [weak self] ch in self?.sendTextToActiveWeb(ch) }
+            keyboard.onBackspace = { [weak self] in self?.sendBackspaceToActiveWeb() }
+            keyboard.onSubmit = { [weak self] in self?.sendSubmitToActiveWeb() }
+            keyboard.onDismiss = { [weak self] in
+                self?.appState.keyboardVisible = false
+                self?.syncFromState()
+            }
+        }
+
+        /// Hands Gear, Settings and the keyboard to the primary window without touching either window's content.
+        private func attachPrimaryChrome() {
+            for node in nodes.values {
+                node.gearBtn.isHidden = !node.model.isPrimary
+                node.homeBtn.isHidden = node.model.isPrimary
+            }
+            guard let node = primaryNode, settingsPanel.superview !== node.rootView else { return }
+
+            // Any window can be primary now, so narrow or short ones get a panel wider than themselves.
+            let w = max(node.baseWidth, 760)
+            let h = max(540, min(node.screenHeight, 600))
+            settingsPanel.frame = CGRect(x: (node.baseWidth - w) * 0.5, y: min((node.screenHeight - h) * 0.5, node.screenHeight - h), width: w, height: h)
+            if !appState.showSettings {
+                settingsPanel.alpha = 0
+                settingsPanel.isHidden = true
+            }
+            node.rootView.addSubview(settingsPanel)
+
+            keyboard.frame = CGRect(x: (node.baseWidth - 820) * 0.5, y: node.screenHeight + 58, width: 820, height: 300)
+            node.rootView.addSubview(keyboard)
+            refreshShadows()
+        }
+
+        private func keyboardFrame(on node: SpatialWindowNode) -> CGRect? {
+            node.model.isPrimary && appState.keyboardVisible ? keyboard.frame : nil
+        }
+
+        private func refreshShadows() {
+            for node in nodes.values { node.updateShadow(keyboardFrame: keyboardFrame(on: node)) }
         }
 
         private func startAR() {
@@ -781,12 +943,13 @@ struct SpatialAREngineView: UIViewRepresentable {
             if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
                 cfg.sceneReconstruction = .mesh
             }
+            cfg.isLightEstimationEnabled = false // nothing 3D is lit, so don't pay for it every frame
             arView.session.run(cfg, options: [.resetTracking, .removeExistingAnchors])
         }
 
         // MARK: - ReplayKit Live Screen Copy (Left Half -> Right Half)
         private func startVRCaptureIfNeeded() {
-            guard !isCapturingVR else { return }
+            guard !isCapturingVR, !isInBackground else { return }
             let recorder = RPScreenRecorder.shared()
             recorder.isMicrophoneEnabled = false
             isCapturingVR = true
@@ -812,6 +975,9 @@ struct SpatialAREngineView: UIViewRepresentable {
             guard let host = containerView else { return }
             let bounds = host.bounds
             let vr = appState.isVRMode
+            let layout = EyeLayout(bounds: bounds, vr: vr, ipd: appState.vrIPD, curve: appState.vrCurve)
+            guard layout != lastEyeLayout else { return }
+            lastEyeLayout = layout
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -826,19 +992,15 @@ struct SpatialAREngineView: UIViewRepresentable {
                 rightEyeLayer.frame = CGRect(origin: .zero, size: bounds.size) // only its left half fits the view
                 rightEyeView.isHidden = false
                 vrLensOverlay.isHidden = false
-
-                let z = max(0.55, min(1.0, appState.vrCameraZoom))
-                arView.frame = leftEye.bounds
-                arView.transform = CGAffineTransform(scaleX: z, y: z)
             } else {
                 leftEye.frame = bounds
                 rightEyeView.isHidden = true
                 vrLensOverlay.isHidden = true
-
-                arView.transform = .identity
-                arView.frame = leftEye.bounds
             }
 
+            // The camera always fills the eye. It used to be rendered 1/zoom larger and scaled back down to this exact
+            // size, so the zoom slider changed nothing on screen and only cost up to 2.8x the pixels in VR.
+            arView.frame = leftEye.bounds
             leftDimView.frame = leftEye.bounds
             leftStage.frame = leftEye.bounds
             scanOverlay.frame = leftEye.bounds
@@ -863,9 +1025,10 @@ struct SpatialAREngineView: UIViewRepresentable {
             let isBlack = (appState.envMode == .black)
             if isBlack {
                 if !arPaused { arView.session.pause(); arPaused = true }
-                headTracker.start()
+                if !isInBackground { headTracker.start() }
                 arView.isHidden = true
                 leftGlowFloor.alpha = 1
+                drag = nil
             } else {
                 headTracker.stop()
                 arView.isHidden = false
@@ -883,26 +1046,22 @@ struct SpatialAREngineView: UIViewRepresentable {
 
             let currentIds = Set(appState.windows.map { $0.id })
             for (id, node) in nodes where !currentIds.contains(id) {
-                node.player?.pause()
-                node.pcView?.stop()
+                if drag?.id == id { drag = nil }
                 if let anc = node.anchor { arView.session.remove(anchor: anc) }
-                node.rootView.removeFromSuperview()
+                node.teardown()
                 nodes.removeValue(forKey: id)
             }
 
-            for model in appState.windows {
-                if let existing = nodes[model.id] {
-                    if existing.model.isPrimary {
-                        updatePrimarySettingsVisibility(existing)
-                        existing.settingsPanel?.sync(from: appState)
-                        updateKeyboardVisibility(existing)
-                    }
-                    continue
-                }
+            for model in appState.windows where nodes[model.id] == nil {
                 let node = buildNode(for: model)
                 nodes[model.id] = node
                 leftStage.addSubview(node.rootView)
             }
+
+            attachPrimaryChrome()
+            settingsPanel.sync(from: appState)
+            updateSettingsVisibility()
+            updateKeyboardVisibility()
         }
 
         private func buildNode(for model: SpatialWindowModel) -> SpatialWindowNode {
@@ -936,12 +1095,9 @@ struct SpatialAREngineView: UIViewRepresentable {
             node.rootView.backgroundColor = .clear
 
             node.screenWrap.frame = CGRect(x: 0, y: 0, width: node.baseWidth, height: node.screenHeight)
-            node.screenWrap.layer.cornerRadius = 24
-            node.screenWrap.layer.masksToBounds = true
             node.screenWrap.backgroundColor = UIColor(red: 0.04, green: 0.04, blue: 0.06, alpha: 1)
-            node.screenWrap.layer.borderWidth = 1.0
-            node.screenWrap.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
             node.rootView.addSubview(node.screenWrap)
+            node.installSurfaceLayers()
 
             // Soft white neon drop shadow
             node.rootView.layer.shadowColor = UIColor.white.cgColor
@@ -955,9 +1111,15 @@ struct SpatialAREngineView: UIViewRepresentable {
             node.dragPill.backgroundColor = UIColor.white.withAlphaComponent(0.75)
             node.dragPill.layer.cornerRadius = 4
             node.dragPill.isUserInteractionEnabled = true
+            node.dragPill.layer.shadowColor = UIColor.systemCyan.cgColor // wall-snap glow, off until snapped
+            node.dragPill.layer.shadowRadius = 10
+            node.dragPill.layer.shadowOpacity = 0
+            node.dragPill.layer.shadowOffset = .zero
+            node.dragPill.layer.shadowPath = UIBezierPath(roundedRect: node.dragPill.bounds, cornerRadius: 4).cgPath
             node.rootView.addSubview(node.dragPill)
+            node.applyCurve(appState.screenCurve, keyboardFrame: nil)
 
-            // Hit area around drag pill for smooth dragging & pinch resizing
+            // Hit area around drag pill for smooth dragging
             let dragHandle = UIView(frame: CGRect(x: node.dragPill.frame.minX - 16, y: barY - 6, width: pillW + 32, height: 44))
             dragHandle.backgroundColor = .clear
             dragHandle.accessibilityIdentifier = model.id.uuidString
@@ -966,9 +1128,27 @@ struct SpatialAREngineView: UIViewRepresentable {
             dragHandle.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handlePillHover(_:))))
             node.rootView.addSubview(dragHandle)
 
-            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
-            node.rootView.accessibilityIdentifier = model.id.uuidString
-            node.rootView.addGestureRecognizer(pinch)
+            // Resize arc outside the bottom-right corner
+            let handle = CornerResizeHandle(corner: CGPoint(x: node.baseWidth, y: node.screenHeight), cornerRadius: SpatialWindowNode.cornerRadius)
+            handle.accessibilityIdentifier = model.id.uuidString
+            handle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleResize(_:))))
+            handle.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleResizeHover(_:))))
+            node.rootView.addSubview(handle)
+
+            // Tilt strips just outside the left/right edges; the thin line inside shows only while used or hovered
+            for x in [CGFloat(-40), node.baseWidth + 4] {
+                let strip = UIView(frame: CGRect(x: x, y: node.screenHeight * 0.16, width: 36, height: node.screenHeight * 0.62))
+                strip.accessibilityIdentifier = model.id.uuidString
+                strip.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleTilt(_:))))
+                strip.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleTiltHover(_:))))
+                let line = UIView(frame: CGRect(x: 15.5, y: strip.bounds.midY - 50, width: 5, height: 100))
+                line.backgroundColor = .systemCyan
+                line.layer.cornerRadius = 2.5
+                line.alpha = 0
+                line.isUserInteractionEnabled = false
+                strip.addSubview(line)
+                node.rootView.addSubview(strip)
+            }
 
             node.closeBtn.frame = CGRect(x: node.dragPill.frame.minX - 48, y: barY, width: 32, height: 32)
             node.closeBtn.setImage(UIImage(systemName: "xmark"), for: .normal)
@@ -981,46 +1161,18 @@ struct SpatialAREngineView: UIViewRepresentable {
             }, for: .touchUpInside)
             node.rootView.addSubview(node.closeBtn)
 
-            if model.isPrimary {
-                node.gearBtn.frame = CGRect(x: node.closeBtn.frame.minX - 40, y: barY, width: 32, height: 32)
-                node.gearBtn.setImage(UIImage(systemName: "gearshape.fill"), for: .normal)
-                node.gearBtn.tintColor = .white
-                node.gearBtn.backgroundColor = UIColor.white.withAlphaComponent(0.22)
-                node.gearBtn.layer.cornerRadius = 16
-                node.gearBtn.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleBtnHover(_:))))
-                node.gearBtn.addAction(UIAction { [weak self] _ in
-                    self?.toggleSettings()
-                }, for: .touchUpInside)
-                node.rootView.addSubview(node.gearBtn)
-
-                let sp = PrimarySettingsPanelView(frame: node.screenWrap.frame)
-                sp.alpha = 0
-                sp.isHidden = true
-                sp.onAction = { [weak self] act in self?.handleSettingsAction(act) }
-                sp.onCameraDim = { [weak self] v in self?.appState.cameraDim = v; self?.syncFromState() }
-                sp.onVRIPD = { [weak self] v in self?.appState.vrIPD = v; self?.layoutEyes() }
-                sp.onVRScale = { [weak self] v in self?.appState.vrScale = v }
-                sp.onVRCurve = { [weak self] v in self?.appState.vrCurve = v; self?.layoutEyes() }
-                sp.onVRCamZoom = { [weak self] v in self?.appState.vrCameraZoom = v; self?.layoutEyes() }
-                sp.sync(from: appState)
-                node.settingsPanel = sp
-                node.rootView.addSubview(sp)
-
-                let kbW = min(node.baseWidth * 0.88, 820)
-                let kbH: CGFloat = 300
-                let kb = GlassKeyboardView(frame: CGRect(x: (node.baseWidth - kbW) * 0.5, y: barY + 46, width: kbW, height: kbH))
-                kb.alpha = 0
-                kb.isHidden = true
-                kb.onType = { [weak self] ch in self?.sendTextToActiveWeb(ch) }
-                kb.onBackspace = { [weak self] in self?.sendBackspaceToActiveWeb() }
-                kb.onSubmit = { [weak self] in self?.sendSubmitToActiveWeb() }
-                kb.onDismiss = { [weak self] in
-                    self?.appState.keyboardVisible = false
-                    self?.syncFromState()
-                }
-                node.keyboardView = kb
-                node.rootView.addSubview(kb)
+            // Gear on the primary window, Home on the others, in the same spot; attachPrimaryChrome shows the right one.
+            for (btn, icon) in [(node.gearBtn, "gearshape.fill"), (node.homeBtn, "house.fill")] {
+                btn.frame = CGRect(x: node.closeBtn.frame.minX - 40, y: barY, width: 32, height: 32)
+                btn.setImage(UIImage(systemName: icon), for: .normal)
+                btn.tintColor = .white
+                btn.backgroundColor = UIColor.white.withAlphaComponent(0.22)
+                btn.layer.cornerRadius = 16
+                btn.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleBtnHover(_:))))
+                node.rootView.addSubview(btn)
             }
+            node.gearBtn.addAction(UIAction { [weak self] _ in self?.toggleSettings() }, for: .touchUpInside)
+            node.homeBtn.addAction(UIAction { [weak self] _ in self?.appState.promoteToPrimary(model.id) }, for: .touchUpInside)
 
             switch model.kind {
             case .web(let urlStr, let isPortrait):
@@ -1047,16 +1199,17 @@ struct SpatialAREngineView: UIViewRepresentable {
                     if isVideo {
                         let opts = PHVideoRequestOptions()
                         opts.isNetworkAccessAllowed = true
-                        PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { avAsset, _, _ in
+                        node.photoRequest = PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { [weak self, weak node] avAsset, _, _ in
                             guard let avAsset = avAsset else { return }
                             DispatchQueue.main.async {
+                                // Closed while loading: don't start a player nobody can stop.
+                                guard let self = self, let node = node, self.nodes[node.model.id] === node else { return }
                                 let player = AVPlayer(playerItem: AVPlayerItem(asset: avAsset))
                                 let layer = AVPlayerLayer(player: player)
                                 layer.videoGravity = .resizeAspectFill
                                 layer.frame = node.screenWrap.bounds
                                 node.screenWrap.layer.addSublayer(layer)
                                 node.player = player
-                                node.playerLayer = layer
                                 player.play()
                             }
                         }
@@ -1064,19 +1217,18 @@ struct SpatialAREngineView: UIViewRepresentable {
                         let iv = UIImageView(frame: node.screenWrap.bounds)
                         iv.contentMode = .scaleAspectFill
                         iv.clipsToBounds = true
-                        node.imageView = iv
                         node.screenWrap.addSubview(iv)
 
                         let opts = PHImageRequestOptions()
                         opts.isNetworkAccessAllowed = true
                         opts.deliveryMode = .highQualityFormat
-                        PHImageManager.default().requestImage(
+                        node.photoRequest = PHImageManager.default().requestImage(
                             for: asset,
                             targetSize: CGSize(width: 1440, height: 1440),
                             contentMode: .aspectFill,
                             options: opts
-                        ) { img, _ in
-                            DispatchQueue.main.async { iv.image = img }
+                        ) { [weak iv] img, _ in
+                            DispatchQueue.main.async { iv?.image = img }
                         }
                     }
                 }
@@ -1086,41 +1238,217 @@ struct SpatialAREngineView: UIViewRepresentable {
             return node
         }
 
-        // MARK: - Gestures (Drag, Pinch, Bluetooth Mouse Hover)
+        // MARK: - Gestures (Drag, Resize, Tilt, Bluetooth Mouse Hover)
+        private func windowNode(for gr: UIGestureRecognizer) -> SpatialWindowNode? {
+            gr.view?.accessibilityIdentifier.flatMap(UUID.init(uuidString:)).flatMap { nodes[$0] }
+        }
+
+        private func windowNode(showing webView: WKWebView?) -> SpatialWindowNode? {
+            nodes.values.first(where: { $0.webView != nil && $0.webView === webView })
+        }
+
+        /// Assigning a @Published value re-syncs the whole scene, so only do it on a real change.
+        private func activate(_ node: SpatialWindowNode) {
+            if appState.activeWindowId != node.model.id { appState.activeWindowId = node.model.id }
+        }
+
+        private func isHovering(_ gr: UIGestureRecognizer) -> Bool { gr.state == .began || gr.state == .changed }
+
+        private func screenCenter(of node: SpatialWindowNode) -> CGPoint {
+            node.screenWrap.convert(CGPoint(x: node.baseWidth * 0.5, y: node.screenHeight * 0.5), to: leftStage)
+        }
+
+        private func cameraPosition() -> SIMD3<Float>? {
+            arView.session.currentFrame.map {
+                let t = $0.camera.transform.columns.3
+                return SIMD3<Float>(t.x, t.y, t.z)
+            }
+        }
+
+        /// Yaw that makes a window at `pos` face `viewer`.
+        private func facingYaw(at pos: SIMD3<Float>, viewer: SIMD3<Float>) -> Float {
+            atan2(viewer.x - pos.x, viewer.z - pos.z)
+        }
+
+        /// Limits how far a window may turn away, so it is never dragged edge-on or seen from behind.
+        private func clampTilt(_ yaw: Float, facing: Float) -> Float {
+            facing + max(-1.05, min(1.05, SurfaceBasis.wrap(yaw - facing)))
+        }
+
         @objc private func handleDragPill(_ gr: UIPanGestureRecognizer) {
-            guard let idStr = gr.view?.accessibilityIdentifier, let id = UUID(uuidString: idStr), let node = nodes[id] else { return }
+            guard let node = windowNode(for: gr) else { return }
             let delta = gr.translation(in: leftStage)
             gr.setTranslation(.zero, in: leftStage)
-            appState.activeWindowId = id
-            node.lastCorners.removeAll()
-            node.isLocked = false
+            activate(node)
 
             if appState.envMode == .black {
                 node.blackOffset.x += delta.x
                 node.blackOffset.y += delta.y
-            } else {
-                let speed: Float = 0.0028
-                node.worldPos += node.rightVec * Float(delta.x) * speed
-                node.worldPos -= node.upVec * Float(delta.y) * speed
+                return
+            }
+
+            switch gr.state {
+            case .began:
+                let distance = cameraPosition().map { simd_distance($0, node.worldPos) } ?? 1.65
+                if node.isWallSnapped {
+                    // Keep holding on to the wall even if you've stepped back since it was hung.
+                    node.freeDistance = max(node.freeDistance, distance - 0.9)
+                } else {
+                    node.freeDistance = max(0.5, min(6, distance))
+                    node.freeYaw = node.yaw
+                    node.freePitch = node.pitch
+                }
+                let c = screenCenter(of: node)
+                drag = (node.model.id, CGPoint(x: c.x + delta.x, y: c.y + delta.y))
+                wall = nil
+                lastWallProbe = 0
+                updatePillGlow(node, dragging: true)
+            case .changed:
+                drag?.point.x += delta.x
+                drag?.point.y += delta.y
+            default:
+                drag = nil
+                updatePillGlow(node, dragging: false)
             }
         }
 
-        @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
-            guard let idStr = gr.view?.accessibilityIdentifier, let id = UUID(uuidString: idStr), let node = nodes[id] else { return }
-            if gr.state == .changed {
-                node.userScale = max(0.55, min(2.0, node.userScale * gr.scale))
-                gr.scale = 1.0
-                node.lastCorners.removeAll()
-                node.isLocked = false
+        /// Once per frame while a pill is held: the window follows the finger (and the phone), or hangs on the wall behind it.
+        private func updateDrag(_ view: CameraView, now: TimeInterval) {
+            guard let d = drag, let node = nodes[d.id] else { return }
+            let dir = view.direction(through: d.point)
+            if now - lastWallProbe > 1.0 / 15.0 {
+                lastWallProbe = now
+                wall = findWall(from: view.origin, direction: dir)
             }
+
+            // Sticks when the wall is within 0.9 m behind the window, lets go past 1.2 m, so it can't flicker at the limit.
+            let limit: Float = node.freeDistance + (node.isWallSnapped ? 1.2 : 0.9)
+            var goal: SpatialWindowNode.Goal?
+            if let w = wall {
+                let facing = simd_dot(w.normal, dir)
+                if facing < -0.15 {
+                    let t = simd_dot(w.normal, w.point - view.origin) / facing
+                    if t > 0.3 && t < limit {
+                        // 3 cm off the surface, flat against it, like a mounted TV
+                        goal = SpatialWindowNode.Goal(pos: view.origin + dir * t + w.normal * 0.03, yaw: atan2(w.normal.x, w.normal.z), pitch: 0)
+                    }
+                }
+            }
+
+            if (goal != nil) != node.isWallSnapped {
+                node.isWallSnapped = (goal != nil)
+                node.easeUntil = now + 0.35
+                updatePillGlow(node, dragging: true)
+            }
+            if goal == nil {
+                let pos = view.origin + dir * node.freeDistance
+                let yaw = clampTilt(node.freeYaw, facing: facingYaw(at: pos, viewer: view.origin))
+                goal = SpatialWindowNode.Goal(pos: pos, yaw: yaw, pitch: node.freePitch)
+            }
+            node.goal = goal
+        }
+
+        private func findWall(from origin: SIMD3<Float>, direction: SIMD3<Float>) -> (point: SIMD3<Float>, normal: SIMD3<Float>)? {
+            func cast(_ target: ARRaycastQuery.Target) -> ARRaycastResult? {
+                arView.session.raycast(ARRaycastQuery(origin: origin, direction: direction, allowing: target, alignment: .vertical)).first
+            }
+            guard let hit = cast(.existingPlaneGeometry) ?? cast(.estimatedPlane) else { return nil }
+            let m = hit.worldTransform
+            var n = SIMD3<Float>(m.columns.1.x, 0, m.columns.1.z) // a plane's Y axis is its normal; walls are plumb
+            guard simd_length(n) > 0.1 else { return nil }
+            n = simd_normalize(n)
+            if simd_dot(n, direction) > 0 { n = -n }
+            return (SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z), n)
+        }
+
+        /// White normally; cyan and pulsing while held on a wall; a still, soft glow once left there.
+        private func updatePillGlow(_ node: SpatialWindowNode, dragging: Bool) {
+            let pulsing = node.isWallSnapped && dragging
+            UIView.animate(withDuration: 0.15) {
+                node.dragPill.backgroundColor = pulsing ? UIColor.systemCyan : UIColor.white.withAlphaComponent(0.75)
+            }
+            let glow = node.dragPill.layer
+            glow.shadowOpacity = node.isWallSnapped ? 0.55 : 0
+            glow.removeAnimation(forKey: "snap")
+            if pulsing {
+                let pulse = CABasicAnimation(keyPath: "shadowOpacity")
+                pulse.fromValue = 0.35
+                pulse.toValue = 1.0
+                pulse.duration = 0.5
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                glow.add(pulse, forKey: "snap")
+            }
+        }
+
+        @objc private func handleResize(_ gr: UIPanGestureRecognizer) {
+            guard let node = windowNode(for: gr), let handle = gr.view as? CornerResizeHandle else { return }
+            let finger = gr.location(in: leftStage)
+            let c = screenCenter(of: node)
+            let distance = max(20, hypot(finger.x - c.x, finger.y - c.y))
+            switch gr.state {
+            case .began:
+                activate(node)
+                handle.setActive(true)
+                resizeStart = (node.userScale, distance)
+            case .changed:
+                node.userScale = max(0.50, min(2.20, resizeStart.scale * distance / resizeStart.distance))
+                node.invalidate()
+            default:
+                handle.setActive(false)
+            }
+        }
+
+        @objc private func handleResizeHover(_ gr: UIHoverGestureRecognizer) {
+            (gr.view as? CornerResizeHandle)?.setActive(isHovering(gr))
+        }
+
+        /// Sideways turns the window (the grabbed edge follows the finger), up/down tips it slightly.
+        @objc private func handleTilt(_ gr: UIPanGestureRecognizer) {
+            guard let node = windowNode(for: gr) else { return }
+            let delta = gr.translation(in: leftStage)
+            gr.setTranslation(.zero, in: leftStage)
+            switch gr.state {
+            case .began:
+                activate(node)
+                tiltsPitch = abs(delta.y) > abs(delta.x)
+                showTiltLine(gr.view, true)
+            case .changed:
+                break
+            default:
+                showTiltLine(gr.view, false)
+                return
+            }
+
+            let turn: Float = tiltsPitch ? 0 : -Float(delta.x) * 0.006
+            let tip: Float = tiltsPitch ? -Float(delta.y) * 0.003 : 0
+            if appState.envMode == .black {
+                node.blackYaw = max(-1.05, min(1.05, node.blackYaw + turn))
+                node.blackPitch = max(-0.3, min(0.3, node.blackPitch + tip))
+            } else {
+                let viewer = cameraPosition() ?? .zero
+                node.goal = nil
+                node.yaw = clampTilt(node.yaw + turn, facing: facingYaw(at: node.worldPos, viewer: viewer))
+                node.pitch = max(-0.3, min(0.3, node.pitch + tip))
+                if node.isWallSnapped {
+                    node.isWallSnapped = false
+                    updatePillGlow(node, dragging: false)
+                }
+            }
+            node.invalidate()
+        }
+
+        @objc private func handleTiltHover(_ gr: UIHoverGestureRecognizer) { showTiltLine(gr.view, isHovering(gr)) }
+
+        private func showTiltLine(_ strip: UIView?, _ on: Bool) {
+            UIView.animate(withDuration: 0.15) { strip?.subviews.first?.alpha = on ? 0.9 : 0 }
         }
 
         @objc private func handlePillHover(_ gr: UIHoverGestureRecognizer) {
-            guard let idStr = gr.view?.accessibilityIdentifier, let id = UUID(uuidString: idStr), let node = nodes[id] else { return }
+            guard let node = windowNode(for: gr), drag == nil else { return }
+            let on = isHovering(gr)
             UIView.animate(withDuration: 0.12) {
-                node.dragPill.backgroundColor = (gr.state == .began || gr.state == .changed)
-                    ? UIColor.systemCyan
-                    : UIColor.white.withAlphaComponent(0.75)
+                node.dragPill.backgroundColor = on ? UIColor.systemCyan : UIColor.white.withAlphaComponent(0.75)
             }
         }
 
@@ -1154,21 +1482,23 @@ struct SpatialAREngineView: UIViewRepresentable {
 
         private func placeNodeInFront(_ node: SpatialWindowNode) {
             node.blackOffset = .zero
+            node.blackYaw = 0
+            node.blackPitch = 0
+            node.yaw = 0
+            node.pitch = 0
+            node.goal = nil
+            node.freeDistance = 1.65
+            node.isWallSnapped = false
+            updatePillGlow(node, dragging: false)
+            node.invalidate()
             if let cam = arView.session.currentFrame?.camera.transform {
                 let forward = -simd_normalize(SIMD3<Float>(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z))
                 let origin = SIMD3<Float>(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
                 // visionOS-style upright window: world-up + yaw only, ignores phone roll/orientation.
-                let worldUp = SIMD3<Float>(0, 1, 0)
                 let flat = SIMD3<Float>(forward.x, 0, forward.z)
-                let yawFwd = simd_length(flat) > 0.1 ? simd_normalize(flat) : SIMD3<Float>(0, 0, -1)
-                let right = simd_normalize(simd_cross(yawFwd, worldUp))
-                let up = worldUp
-
-                let offset = node.model.isPrimary ? SIMD3<Float>(0, 0, 0) : (right * 0.42 + up * 0.05)
+                node.yaw = simd_length(flat) > 0.1 ? atan2(-flat.x, -flat.z) : 0
+                let offset = node.model.isPrimary ? SIMD3<Float>(0, 0, 0) : (node.basis.right * 0.42 + SIMD3<Float>(0, 0.05, 0))
                 node.worldPos = origin + forward * 1.65 + offset
-                node.rightVec = right
-                node.upVec = up
-                node.lastCorners.removeAll()
 
                 var m = matrix_identity_float4x4
                 m.columns.3 = SIMD4<Float>(node.worldPos.x, node.worldPos.y, node.worldPos.z, 1)
@@ -1177,17 +1507,14 @@ struct SpatialAREngineView: UIViewRepresentable {
                 arView.session.add(anchor: anc)
             } else {
                 node.worldPos = SIMD3<Float>(0, 0, -1.65)
-                node.rightVec = SIMD3<Float>(1, 0, 0)
-                node.upVec = SIMD3<Float>(0, 1, 0)
             }
         }
 
         private func recenterAll() {
             headTracker.recenter()
+            drag = nil
             for node in nodes.values {
                 if let old = node.anchor { arView.session.remove(anchor: old) }
-                node.lastCorners.removeAll()
-                node.isLocked = false
                 placeNodeInFront(node)
             }
         }
@@ -1201,6 +1528,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             }
             syncFromState()
             isScanningQR = true
+            arView.session.delegate = self // 60 frame callbacks a second, so only while scanning
             leftStage.isHidden = true
             scanOverlay.isHidden = false
         }
@@ -1208,6 +1536,7 @@ struct SpatialAREngineView: UIViewRepresentable {
         @objc private func cancelPCScan() {
             guard isScanningQR else { return }
             isScanningQR = false
+            arView.session.delegate = nil
             leftStage.isHidden = false
             scanOverlay.isHidden = true
             if let env = envBeforeScan {
@@ -1217,7 +1546,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             }
         }
 
-        /// Accepts only sppc://<host>:<port>?k=<alnum token> from SpatialPocketPC; any other QR is ignored.
+        /// Accepts only sppc://<host>:<port>?k=<alnum token> from the DeepIn PC app; any other QR is ignored.
         private func handleScannedQR(_ payload: String) -> Bool {
             guard let c = URLComponents(string: payload), c.scheme == "sppc",
                   let host = c.host, !host.isEmpty,
@@ -1256,14 +1585,12 @@ struct SpatialAREngineView: UIViewRepresentable {
 
         private func toggleSettings() {
             appState.showSettings.toggle()
-            if let p = nodes.values.first(where: { $0.model.isPrimary }) {
-                updatePrimarySettingsVisibility(p)
-                p.settingsPanel?.sync(from: appState)
-            }
+            settingsPanel.sync(from: appState)
+            updateSettingsVisibility()
         }
 
-        private func updatePrimarySettingsVisibility(_ node: SpatialWindowNode) {
-            guard let sp = node.settingsPanel else { return }
+        private func updateSettingsVisibility() {
+            let sp = settingsPanel
             let show = appState.showSettings
             if show && sp.isHidden {
                 sp.isHidden = false
@@ -1276,30 +1603,40 @@ struct SpatialAREngineView: UIViewRepresentable {
 
         private func toggleKeyboard() {
             appState.keyboardVisible.toggle()
-            if let p = nodes.values.first(where: { $0.model.isPrimary }) {
-                updateKeyboardVisibility(p)
-            }
+            updateKeyboardVisibility()
         }
 
-        private func updateKeyboardVisibility(_ node: SpatialWindowNode) {
-            guard let kb = node.keyboardView else { return }
+        private func updateKeyboardVisibility() {
+            let kb = keyboard
             let show = appState.keyboardVisible
             if show && kb.isHidden {
                 kb.isHidden = false
                 kb.alpha = 0
+                refreshShadows()
                 UIView.animate(withDuration: 0.22) { kb.alpha = 1 }
             } else if !show && !kb.isHidden {
-                UIView.animate(withDuration: 0.18, animations: { kb.alpha = 0 }) { _ in kb.isHidden = true }
+                UIView.animate(withDuration: 0.18, animations: { kb.alpha = 0 }) { [weak self] _ in
+                    kb.isHidden = true
+                    self?.refreshShadows()
+                }
             }
         }
 
         private func handleSettingsAction(_ action: String) {
             switch action {
             case "done": appState.showSettings = false; syncFromState()
-            case "youtube": appState.openYouTube()
-            case "instagram": appState.openInstagram()
+            case "youtube":
+                // Go to the window already on YouTube; otherwise open a new one rather than replace what's playing.
+                if let n = nodes.values.first(where: { $0.webView?.url?.host?.hasSuffix("youtube.com") == true }) {
+                    appState.focus(n.model.id)
+                } else {
+                    appState.openWeb("https://www.youtube.com", title: "YouTube")
+                }
+            case "instagram": appState.openWeb("https://www.instagram.com", title: "Instagram", isPortrait: true)
+            case "spotify": appState.openWeb("https://open.spotify.com", title: "Spotify")
+            case "gemini": appState.openWeb("https://gemini.google.com", title: "Gemini")
             case "gallery": appState.openGallery()
-            case "web": appState.openDuckDuckGo()
+            case "web": appState.openWeb("https://duckduckgo.com", title: "Web")
             case "pc_share": startPCScan()
             case "toggle_env":
                 appState.envMode = (appState.envMode == .ar) ? .black : .ar
@@ -1316,17 +1653,18 @@ struct SpatialAREngineView: UIViewRepresentable {
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             if message.name == "spatialFS", let state = message.body as? String {
                 // Grow the window that actually went fullscreen (YouTube, Web, any page), not only the primary.
-                if let p = nodes.values.first(where: { $0.webView != nil && $0.webView === message.webView }) {
-                    p.isVideoFullscreenExpanded = (state == "enter")
-                    p.lastCorners.removeAll()
-                }
+                windowNode(showing: message.webView)?.isVideoFullscreenExpanded = (state == "enter")
             } else if message.name == "spatialKeyboard", let dict = message.body as? [String: Any] {
-                if let p = nodes.values.first(where: { $0.model.isPrimary }) {
-                    if let val = dict["value"] as? String { p.keyboardView?.setPreviewText(val) }
-                    appState.keyboardVisible = true
-                    updateKeyboardVisibility(p)
-                }
+                if let n = windowNode(showing: message.webView) { activate(n) } // type into the window that asked
+                if let val = dict["value"] as? String { keyboard.setPreviewText(val) }
+                appState.keyboardVisible = true
+                updateKeyboardVisibility()
             }
+        }
+
+        /// A new page starts windowed, even if the old one was left in fullscreen.
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            windowNode(showing: webView)?.isVideoFullscreenExpanded = false
         }
 
         private func activeWebNode() -> SpatialWindowNode? {
@@ -1354,9 +1692,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                 self.ps4Controller = c
                 self.appState.ps4Connected = true
                 self.cursorDot.isHidden = false
-                if let p = self.nodes.values.first(where: { $0.model.isPrimary }) {
-                    p.settingsPanel?.sync(from: self.appState)
-                }
+                self.settingsPanel.sync(from: self.appState)
             }
             NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
                 guard let self = self else { return }
@@ -1373,15 +1709,19 @@ struct SpatialAREngineView: UIViewRepresentable {
 
         private func pollPS4() {
             guard let pad = ps4Controller?.extendedGamepad else { return }
-            guard let active = nodes.values.first(where: { $0.model.id == appState.activeWindowId }) ?? nodes.values.first(where: { $0.model.isPrimary }) else { return }
+            // Settings and the keyboard hang on the primary window, so the cursor goes there while either is open.
+            let onPrimary = appState.showSettings || appState.keyboardVisible
+            guard let active = (onPrimary ? nil : appState.activeWindowId.flatMap { nodes[$0] }) ?? primaryNode else { return }
 
-            let maxY: CGFloat = appState.keyboardVisible ? (active.screenHeight + 360) : (active.screenHeight + 56)
+            let reach = cursorBounds(on: active)
             let lx = CGFloat(pad.leftThumbstick.xAxis.value)
             let ly = CGFloat(pad.leftThumbstick.yAxis.value)
             if abs(lx) > 0.12 || abs(ly) > 0.12 {
-                cursorWinPt.x = max(0, min(active.baseWidth, cursorWinPt.x + lx * 14.0))
-                cursorWinPt.y = max(0, min(maxY, cursorWinPt.y - ly * 14.0))
+                cursorWinPt.x += lx * 14.0
+                cursorWinPt.y -= ly * 14.0
             }
+            cursorWinPt.x = max(reach.minX, min(reach.maxX, cursorWinPt.x))
+            cursorWinPt.y = max(reach.minY, min(reach.maxY, cursorWinPt.y))
 
             let ry = CGFloat(pad.rightThumbstick.yAxis.value)
             if abs(ry) > 0.18, !appState.showSettings, let wv = active.webView {
@@ -1413,30 +1753,39 @@ struct SpatialAREngineView: UIViewRepresentable {
             }
 
             let ptInLeft = active.rootView.layer.convert(cursorWinPt, to: leftEye.layer)
+            guard abs(ptInLeft.x - cursorDot.center.x) > 0.05 || abs(ptInLeft.y - cursorDot.center.y) > 0.05 else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             cursorDot.center = ptInLeft
             CATransaction.commit()
         }
 
+        /// Everything the PS4 cursor may reach, in the window's own coordinates.
+        private func cursorBounds(on node: SpatialWindowNode) -> CGRect {
+            var area = CGRect(x: 0, y: 0, width: node.baseWidth, height: node.screenHeight + 56).union(node.gearBtn.frame)
+            if node.model.isPrimary {
+                if appState.showSettings { area = area.union(settingsPanel.frame) }
+                if appState.keyboardVisible { area = area.union(keyboard.frame) }
+            }
+            return area
+        }
+
         private func performPS4Click(on node: SpatialWindowNode) {
             let pt = cursorWinPt
-            if let kb = node.keyboardView, !kb.isHidden, kb.frame.contains(pt) {
-                let kpt = kb.convert(pt, from: node.rootView)
-                kb.pressAt(localPoint: kpt)
+            if node.model.isPrimary, !keyboard.isHidden, keyboard.frame.contains(pt) {
+                keyboard.pressAt(localPoint: keyboard.convert(pt, from: node.rootView))
                 return
             }
-            if node.model.isPrimary && node.gearBtn.frame.insetBy(dx: -8, dy: -8).contains(pt) {
-                toggleSettings()
+            if node.gearBtn.frame.insetBy(dx: -4, dy: -8).contains(pt) { // Gear and Home share this spot
+                if node.model.isPrimary { toggleSettings() } else { appState.promoteToPrimary(node.model.id) }
                 return
             }
             if node.closeBtn.frame.insetBy(dx: -8, dy: -8).contains(pt) {
                 appState.closeWindow(node.model.id)
                 return
             }
-            if appState.showSettings, let sp = node.settingsPanel, !sp.isHidden {
-                let spt = sp.convert(pt, from: node.rootView)
-                sp.pressAt(localPoint: spt)
+            if appState.showSettings, node.model.isPrimary {
+                settingsPanel.pressAt(localPoint: settingsPanel.convert(pt, from: node.rootView))
                 return
             }
             if let wv = node.webView, node.screenWrap.frame.contains(pt) {
@@ -1445,95 +1794,83 @@ struct SpatialAREngineView: UIViewRepresentable {
             }
         }
 
-        @objc private func onTick() {
+        private func onTick() {
             guard containerView != nil else { return }
+            layoutEyes() // no-op unless the screen actually changed (rotation)
+            if !isScanningQR { updateWindows() } // windows are hidden while scanning
+            pollPS4()
+        }
+
+        private func updateWindows() {
+            let eye = leftStage.bounds.size
+            guard eye.width > 1, eye.height > 1 else { return }
+            let now = CACurrentMediaTime()
             let isBlack = (appState.envMode == .black)
-            if isBlack { headTracker.update() }
+            var view: CameraView?
+            if isBlack {
+                headTracker.update()
+            } else if let frame = arView.session.currentFrame {
+                let orientation = containerView?.window?.windowScene?.interfaceOrientation ?? .landscapeRight
+                let v = CameraView(camera: frame.camera, orientation: orientation, size: eye)
+                updateDrag(v, now: now)
+                view = v
+            }
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
 
-            let eyeW = leftStage.bounds.width
-            let eyeH = leftStage.bounds.height
-
-            // Per-tick, not per-node: one frame read, one inverse, real device orientation (landscapeLeft/Right/portrait).
-            let curFrame = isBlack ? nil : arView.session.currentFrame
-            let curCamInv = curFrame.map { simd_inverse($0.camera.transform) }
-            let orient = containerView?.window?.windowScene?.interfaceOrientation ?? .landscapeRight
-            let vp = CGSize(width: eyeW, height: eyeH)
-
             for node in nodes.values {
-                let scaleFactor: CGFloat = (appState.isVRMode ? appState.vrScale : 1.0)
-                    * node.userScale
-                    * (node.isVideoFullscreenExpanded ? 1.48 : 1.0)
+                let expandTarget: CGFloat = node.isVideoFullscreenExpanded ? 1.48 : 1.0
+                let expanding = abs(expandTarget - node.expand) > 0.002
+                node.expand = expanding ? node.expand + (expandTarget - node.expand) * 0.22 : expandTarget
+                let scale: CGFloat = (appState.isVRMode ? appState.vrScale : 1.0) * node.userScale * node.expand
+                let moving = expanding || node.goal != nil
 
+                let quad: ScreenQuad
                 if isBlack {
-                    let yawOffset = CGFloat(-headTracker.deltaYaw) * eyeW * 1.15
-                    let pitchOffset = CGFloat(headTracker.deltaPitch) * eyeH * 1.15
-                    let s = min(eyeW / 1180.0, eyeH / 720.0) * scaleFactor
-                    let cx = eyeW * 0.5 + yawOffset + node.blackOffset.x - (node.baseWidth * s * 0.5)
-                    let cy = eyeH * 0.44 + pitchOffset + node.blackOffset.y - (node.screenHeight * s * 0.5)
-
-                    var t = CATransform3DIdentity
-                    t = CATransform3DTranslate(t, cx, cy, 0)
-                    t = CATransform3DScale(t, s, s, 1)
-                    node.rootView.layer.transform = t
+                    let s = min(eye.width / 1180.0, eye.height / 720.0) * scale
+                    let center = CGPoint(
+                        x: eye.width * 0.5 - CGFloat(headTracker.deltaYaw) * eye.width * 1.15 + node.blackOffset.x,
+                        y: eye.height * 0.44 + CGFloat(headTracker.deltaPitch) * eye.height * 1.15 + node.blackOffset.y
+                    )
+                    quad = node.blackQuad(center: center, scale: s)
                 } else {
-                    guard let frame = curFrame, let camInv = curCamInv else { continue }
-
-                    let hw = node.physicalWidth * 0.5 * Float(scaleFactor)
-                    let hh = hw * Float(node.screenHeight / max(node.baseWidth, 1))
-                    let r = node.rightVec * hw
-                    let u = node.upVec * hh
-                    let c = node.worldPos
-
-                    let corners3D: [SIMD3<Float>] = [
-                        c - r + u, // top-left
-                        c + r + u, // top-right
-                        c + r - u, // bottom-right
-                        c - r - u  // bottom-left
-                    ]
-
-                    // Behind-camera guard on ALL 4 corners
-                    var anyBehind = false
-                    for p in corners3D {
-                        let cp = camInv * SIMD4<Float>(p.x, p.y, p.z, 1)
-                        if cp.z > -0.15 { anyBehind = true; break }
-                    }
-                    if anyBehind {
-                        node.rootView.isHidden = true
+                    guard let view = view else { continue }
+                    node.stepTowardGoal(now: now, held: drag?.id == node.model.id)
+                    let halfW = node.physicalWidth * 0.5 * Float(scale)
+                    let halfH = halfW * Float(node.screenHeight / max(node.baseWidth, 1))
+                    guard let q = view.project(center: node.worldPos, basis: node.basis, halfWidth: halfW, halfHeight: halfH) else {
+                        if !node.rootView.isHidden { node.rootView.isHidden = true }
                         continue
                     }
-                    node.rootView.isHidden = false
+                    quad = q
+                }
+                if node.rootView.isHidden { node.rootView.isHidden = false }
 
-                    let dst = corners3D.map {
-                        frame.camera.projectPoint($0, orientation: orient, viewportSize: vp)
+                // Hysteresis deadband (0.75pt / 2.2pt) on max corner movement: no homography, no layer write.
+                // Black mode has no camera noise to hide, so it only skips frames that are truly unchanged.
+                if !moving, let last = node.lastQuad {
+                    let limit: CGFloat = isBlack ? 0.05 : (node.isLocked ? 2.2 : 0.75)
+                    if quad.maxDelta(to: last) < limit {
+                        node.isLocked = true
+                        continue
                     }
-
-                    // Hysteresis deadband (0.75pt / 2.2pt) on max corner movement
-                    if node.lastCorners.count == 4 {
-                        var maxD: CGFloat = 0
-                        for i in 0..<4 {
-                            let d = hypot(dst[i].x - node.lastCorners[i].x, dst[i].y - node.lastCorners[i].y)
-                            if d > maxD { maxD = d }
-                        }
-                        let thresh: CGFloat = node.isLocked ? 2.2 : 0.75
-                        if maxD < thresh {
-                            node.isLocked = true
-                            continue
-                        }
-                    }
-                    node.isLocked = false
-                    node.lastCorners = dst
-
-                    if let mat = HomographySolver.computeTransform(width: node.baseWidth, height: node.screenHeight, dst: dst) {
-                        node.rootView.layer.transform = mat
-                    }
+                }
+                node.isLocked = false
+                node.lastQuad = quad
+                if let m = HomographySolver.computeTransform(width: node.baseWidth, height: node.screenHeight, quad: quad) {
+                    node.rootView.layer.transform = m
                 }
             }
 
             CATransaction.commit()
-            pollPS4()
         }
     }
+}
+
+/// CADisplayLink keeps its target alive; this stands in for the engine and ends the link once the engine is gone.
+private final class DisplayLinkProxy: NSObject {
+    private let tick: () -> Bool
+    init(tick: @escaping () -> Bool) { self.tick = tick }
+    @objc func fire(_ link: CADisplayLink) { if !tick() { link.invalidate() } }
 }

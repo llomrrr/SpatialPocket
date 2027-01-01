@@ -16,7 +16,7 @@ enum WindowKind: Equatable {
 
 final class SpatialWindowModel: Identifiable, ObservableObject {
     let id = UUID()
-    let isPrimary: Bool
+    @Published var isPrimary: Bool // exactly one window is primary; only AppState changes it
     @Published var kind: WindowKind
     @Published var title: String
 
@@ -41,6 +41,7 @@ final class AppState: ObservableObject {
     @Published var vrScale: CGFloat = 0.88
     @Published var vrCurve: CGFloat = 0.16
     @Published var vrCameraZoom: CGFloat = 0.76
+    @Published var screenCurve: CGFloat = 0.4
     @Published var ps4Connected: Bool = false
     @Published var keyboardVisible: Bool = false
 
@@ -53,52 +54,35 @@ final class AppState: ObservableObject {
         activeWindowId = windows.first?.id
     }
 
-    func openYouTube() {
-        if let p = windows.first {
-            p.kind = .web(url: "https://www.youtube.com", isPortrait: false)
-            p.title = "YouTube"
-            activeWindowId = p.id
-            showSettings = false
-            settingsChangedTrigger.send()
-        }
+    private func open(_ model: SpatialWindowModel) {
+        windows.append(model)
+        focus(model.id)
     }
 
-    func openInstagram() {
-        let model = SpatialWindowModel(
-            isPrimary: false,
-            kind: .web(url: "https://www.instagram.com", isPortrait: true),
-            title: "Instagram"
-        )
-        windows.append(model)
-        activeWindowId = model.id
+    /// Makes a window the active one and closes Settings.
+    func focus(_ id: UUID) {
+        activeWindowId = id
         showSettings = false
         settingsChangedTrigger.send()
     }
 
-    func openDuckDuckGo() {
-        let model = SpatialWindowModel(
-            isPrimary: false,
-            kind: .web(url: "https://duckduckgo.com", isPortrait: false),
-            title: "Web"
-        )
-        windows.append(model)
-        activeWindowId = model.id
-        showSettings = false
-        settingsChangedTrigger.send()
+    func openWeb(_ url: String, title: String, isPortrait: Bool = false) {
+        open(SpatialWindowModel(isPrimary: false, kind: .web(url: url, isPortrait: isPortrait), title: title))
+    }
+
+    /// Home button: this window takes over Gear, Settings and the 3D keyboard; its content keeps playing.
+    func promoteToPrimary(_ id: UUID) {
+        guard let next = windows.first(where: { $0.id == id }), !next.isPrimary else { return }
+        windows.forEach { $0.isPrimary = ($0.id == id) }
+        focus(id)
     }
 
     func openGallery() {
         if let existing = windows.first(where: { if case .gallery = $0.kind { return true }; return false }) {
-            activeWindowId = existing.id
-            showSettings = false
-            settingsChangedTrigger.send()
+            focus(existing.id)
             return
         }
-        let model = SpatialWindowModel(isPrimary: false, kind: .gallery, title: "Gallery")
-        windows.append(model)
-        activeWindowId = model.id
-        showSettings = false
-        settingsChangedTrigger.send()
+        open(SpatialWindowModel(isPrimary: false, kind: .gallery, title: "Gallery"))
     }
 
     func openLocalMedia(asset: PHAsset) {
@@ -106,25 +90,19 @@ final class AppState: ObservableObject {
         let h = CGFloat(max(asset.pixelHeight, 1))
         let aspect = w / h
         let isVideo = asset.mediaType == .video
-        let model = SpatialWindowModel(
+        open(SpatialWindowModel(
             isPrimary: false,
             kind: .localMedia(assetId: asset.localIdentifier, isVideo: isVideo, aspect: aspect),
             title: isVideo ? "Video" : "Photo"
-        )
-        windows.append(model)
-        activeWindowId = model.id
-        showSettings = false
-        settingsChangedTrigger.send()
+        ))
     }
 
     /// One PC window at a time: a new scan replaces the old stream.
     func openPCStream(host: String, port: UInt16, token: String) {
-        windows.removeAll { if case .pcStream = $0.kind { return true }; return false }
-        let model = SpatialWindowModel(isPrimary: false, kind: .pcStream(host: host, port: port, token: token), title: "PC")
-        windows.append(model)
-        activeWindowId = model.id
-        showSettings = false
-        settingsChangedTrigger.send()
+        let isPC: (SpatialWindowModel) -> Bool = { if case .pcStream = $0.kind { return true }; return false }
+        let wasPrimary = windows.contains { isPC($0) && $0.isPrimary } // never leave the app without a primary window
+        windows.removeAll(where: isPC)
+        open(SpatialWindowModel(isPrimary: wasPrimary, kind: .pcStream(host: host, port: port, token: token), title: "PC"))
     }
 
     func closeWindow(_ id: UUID) {
@@ -136,7 +114,7 @@ final class AppState: ObservableObject {
         }
         windows.remove(at: idx)
         if activeWindowId == id {
-            activeWindowId = windows.first?.id
+            activeWindowId = windows.first(where: { $0.isPrimary })?.id
         }
         settingsChangedTrigger.send()
     }
