@@ -40,7 +40,6 @@ final class AppState: ObservableObject {
     @Published var vrIPD: CGFloat = 0.0
     @Published var vrScale: CGFloat = 0.88
     @Published var vrCurve: CGFloat = 0.16
-    @Published var vrCameraZoom: CGFloat = 0.76
     @Published var screenCurve: CGFloat = 0.4
     @Published var ps4Connected: Bool = false
     @Published var keyboardVisible: Bool = false

@@ -207,7 +207,6 @@ final class PrimarySettingsPanelView: UIView {
     var onVRIPD: ((CGFloat) -> Void)?
     var onVRScale: ((CGFloat) -> Void)?
     var onVRCurve: ((CGFloat) -> Void)?
-    var onVRCamZoom: ((CGFloat) -> Void)?
     var onScreenCurve: ((CGFloat) -> Void)?
 
     private let envBtn = UIButton(type: .custom)
@@ -217,14 +216,12 @@ final class PrimarySettingsPanelView: UIView {
     private let ipdSlider = UISlider()
     private let sizeSlider = UISlider()
     private let curveSlider = UISlider()
-    private let camZoomSlider = UISlider()
     private let screenCurveSlider = UISlider()
 
     private let dimValue = UILabel()
     private let ipdValue = UILabel()
     private let sizeValue = UILabel()
     private let curveValue = UILabel()
-    private let camZoomValue = UILabel()
     private let screenCurveValue = UILabel()
 
     override init(frame: CGRect) {
@@ -322,7 +319,7 @@ final class PrimarySettingsPanelView: UIView {
         // Side by side, so every control stays on the panel: the PS4 cursor can't scroll it.
         let looks = UIStackView(arrangedSubviews: [
             makeSliderRow(label: "Camera Brightness", slider: dimSlider, valueLabel: dimValue, min: 0, max: 0.95, tag: 1),
-            makeSliderRow(label: "Screen Curve", slider: screenCurveSlider, valueLabel: screenCurveValue, min: 0, max: 1, tag: 6)
+            makeSliderRow(label: "Screen Curve", slider: screenCurveSlider, valueLabel: screenCurveValue, min: 0, max: 1, tag: 5)
         ])
         looks.axis = .horizontal
         looks.spacing = 10
@@ -331,7 +328,6 @@ final class PrimarySettingsPanelView: UIView {
         stack.addArrangedSubview(makeSliderRow(label: "VR Eye Gap (IPD)", slider: ipdSlider, valueLabel: ipdValue, min: -80, max: 80, tag: 2))
         stack.addArrangedSubview(makeSliderRow(label: "VR Screen Size", slider: sizeSlider, valueLabel: sizeValue, min: 0.55, max: 1.35, tag: 3))
         stack.addArrangedSubview(makeSliderRow(label: "VR Lens Curve", slider: curveSlider, valueLabel: curveValue, min: 0.0, max: 0.45, tag: 4))
-        stack.addArrangedSubview(makeSliderRow(label: "VR Cam Zoom (FOV)", slider: camZoomSlider, valueLabel: camZoomValue, min: 0.60, max: 1.00, tag: 5))
 
         NSLayoutConstraint.activate([
             blur.topAnchor.constraint(equalTo: topAnchor),
@@ -431,8 +427,6 @@ final class PrimarySettingsPanelView: UIView {
         sizeValue.text = String(format: "%.2fx", state.vrScale)
         curveSlider.value = Float(state.vrCurve)
         curveValue.text = String(format: "%.2f", state.vrCurve)
-        camZoomSlider.value = Float(state.vrCameraZoom)
-        camZoomValue.text = String(format: "%.2fx", state.vrCameraZoom)
         screenCurveSlider.value = Float(state.screenCurve)
         screenCurveValue.text = "\(Int((state.screenCurve * 100).rounded()))%"
     }
@@ -466,8 +460,7 @@ final class PrimarySettingsPanelView: UIView {
         case 2: ipdValue.text = "\(Int(sender.value))"; onVRIPD?(CGFloat(sender.value))
         case 3: sizeValue.text = String(format: "%.2fx", sender.value); onVRScale?(CGFloat(sender.value))
         case 4: curveValue.text = String(format: "%.2f", sender.value); onVRCurve?(CGFloat(sender.value))
-        case 5: camZoomValue.text = String(format: "%.2fx", sender.value); onVRCamZoom?(CGFloat(sender.value))
-        case 6: screenCurveValue.text = "\(Int((sender.value * 100).rounded()))%"; onScreenCurve?(CGFloat(sender.value))
+        case 5: screenCurveValue.text = "\(Int((sender.value * 100).rounded()))%"; onScreenCurve?(CGFloat(sender.value))
         default: break
         }
     }
@@ -478,7 +471,7 @@ final class PrimarySettingsPanelView: UIView {
             btn.sendActions(for: .touchUpInside)
             return true
         }
-        for s in [dimSlider, screenCurveSlider, ipdSlider, sizeSlider, curveSlider, camZoomSlider] {
+        for s in [dimSlider, screenCurveSlider, ipdSlider, sizeSlider, curveSlider] {
             let f = s.convert(s.bounds.insetBy(dx: -8, dy: -20), to: self)
             if f.contains(pt) {
                 let spt = s.convert(pt, from: self)
@@ -890,7 +883,6 @@ struct SpatialAREngineView: UIViewRepresentable {
             settingsPanel.onVRIPD = { [weak self] v in self?.appState.vrIPD = v; self?.layoutEyes() }
             settingsPanel.onVRScale = { [weak self] v in self?.appState.vrScale = v }
             settingsPanel.onVRCurve = { [weak self] v in self?.appState.vrCurve = v; self?.layoutEyes() }
-            settingsPanel.onVRCamZoom = { [weak self] v in self?.appState.vrCameraZoom = v }
             settingsPanel.onScreenCurve = { [weak self] v in
                 guard let self = self else { return }
                 self.appState.screenCurve = v
@@ -1000,8 +992,6 @@ struct SpatialAREngineView: UIViewRepresentable {
                 vrLensOverlay.isHidden = true
             }
 
-            // The camera always fills the eye. It used to be rendered 1/zoom larger and scaled back down to this exact
-            // size, so the zoom slider changed nothing on screen and only cost up to 2.8x the pixels in VR.
             arView.frame = leftEye.bounds
             leftDimView.frame = leftEye.bounds
             leftStage.frame = leftEye.bounds
