@@ -50,30 +50,29 @@ final class CornerResizeHandle: UIView {
     private static let pad: CGFloat = 14    // how far the touch area runs along each edge before the corner
     private static let reach: CGFloat = 78  // touch radius measured from the centre of the rounded corner
     private let arc = CAShapeLayer()
+    private let innerRadius: CGFloat
 
     /// `corner` is the window's bottom-right corner in the parent's coordinates.
     init(corner: CGPoint, cornerRadius: CGFloat) {
-        let side = Self.pad + Self.reach
-        super.init(frame: CGRect(x: corner.x - cornerRadius - Self.pad, y: corner.y - cornerRadius - Self.pad, width: side, height: side))
-        arc.path = UIBezierPath(arcCenter: CGPoint(x: Self.pad, y: Self.pad), radius: cornerRadius + 14,
+        innerRadius = cornerRadius + 3
+        let side = CornerResizeHandle.pad + CornerResizeHandle.reach
+        super.init(frame: CGRect(x: corner.x - cornerRadius - CornerResizeHandle.pad, y: corner.y - cornerRadius - CornerResizeHandle.pad, width: side, height: side))
+        arc.path = UIBezierPath(arcCenter: CGPoint(x: CornerResizeHandle.pad, y: CornerResizeHandle.pad), radius: cornerRadius + 14,
                                 startAngle: .pi * 0.04, endAngle: .pi * 0.46, clockwise: true).cgPath
         arc.fillColor = nil
         arc.lineCap = .round
         arc.contentsScale = UIScreen.main.scale
         layer.addSublayer(arc)
-        innerRadius = cornerRadius + 3
         setActive(false)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    private var innerRadius: CGFloat = 0
-
     /// Only the ring outside the window: the page's own bottom-right button (YouTube fullscreen) must stay tappable.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         guard bounds.contains(point) else { return false }
-        let d = hypot(max(0, point.x - Self.pad), max(0, point.y - Self.pad))
-        return d > innerRadius && d < Self.reach
+        let d = hypot(max(0, point.x - CornerResizeHandle.pad), max(0, point.y - CornerResizeHandle.pad))
+        return d > innerRadius && d < CornerResizeHandle.reach
     }
 
     func setActive(_ on: Bool) {

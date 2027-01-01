@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms> <!-- only for the tray icon: WPF has none -->
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>DeepIn</RootNamespace>
+    <AssemblyName>DeepIn</AssemblyName>
+    <Product>DeepIn</Product>
+    <AssemblyTitle>DeepIn</AssemblyTitle>
+    <Version>5.3.0</Version>
+    <ApplicationIcon>DeepIn.ico</ApplicationIcon>
+    <NoWarn>$(NoWarn);WPF0001</NoWarn> <!-- ThemeMode is flagged as preview -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+    <Resource Include="DeepIn.ico" />
+    <!-- WinForms names clash with WPF's; the few we need are written in full -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+</Project>

@@ -74,7 +74,9 @@ private struct CameraView {
         let proj = camera.projectionMatrix(for: orientation, viewportSize: size, zNear: 0.01, zFar: 100)
         let nx = Float(p.x / size.width) * 2 - 1
         let ny = 1 - Float(p.y / size.height) * 2
-        let local = SIMD4<Float>((nx + proj.columns.2.x) / proj.columns.0.x, (ny + proj.columns.2.y) / proj.columns.1.y, -1, 0)
+        let x: Float = (nx + proj.columns.2.x) / proj.columns.0.x
+        let y: Float = (ny + proj.columns.2.y) / proj.columns.1.y
+        let local = SIMD4<Float>(x, y, -1, 0)
         let world = simd_inverse(camera.viewMatrix(for: orientation)) * local
         return simd_normalize(SIMD3<Float>(world.x, world.y, world.z))
     }
@@ -126,7 +128,7 @@ final class HeadRotationTracker {
         let yaw = atan2(Float(-m.m32), Float(-m.m31))
         let pitch = asin(max(-1, min(1, Float(-m.m33))))
         // Every sensor start picks a new arbitrary zero yaw, so the reference is rebuilt from the angles last shown.
-        let r = ref ?? (yaw + deltaYaw, pitch - deltaPitch)
+        let r = ref ?? (yaw: yaw + deltaYaw, pitch: pitch - deltaPitch)
         ref = r
         deltaYaw = SurfaceBasis.wrap(r.yaw - yaw) // turning right = clockwise from above = yaw decreasing -> positive
         deltaPitch = pitch - r.pitch              // looking up -> positive
@@ -1330,7 +1332,9 @@ struct SpatialAREngineView: UIViewRepresentable {
                     let t = simd_dot(w.normal, w.point - view.origin) / facing
                     if t > 0.3 && t < limit {
                         // 3 cm off the surface, flat against it, like a mounted TV
-                        goal = SpatialWindowNode.Goal(pos: view.origin + dir * t + w.normal * 0.03, yaw: atan2(w.normal.x, w.normal.z), pitch: 0)
+                        let gap: Float = 0.03
+                        let onWall: SIMD3<Float> = view.origin + dir * t
+                        goal = SpatialWindowNode.Goal(pos: onWall + w.normal * gap, yaw: atan2(w.normal.x, w.normal.z), pitch: 0)
                     }
                 }
             }
