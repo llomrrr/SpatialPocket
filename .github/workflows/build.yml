@@ -2,7 +2,7 @@ name: Build Unsigned iOS IPA
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, "v*" ]
   workflow_dispatch:
 
 jobs:
@@ -18,8 +18,14 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Check the pure math and parsing code
+        run: |
+          swiftc SpatialPocket/SpatialMath.swift Tests/main.swift -o /tmp/checks && /tmp/checks
+
       - name: Build unsigned Release app
         run: |
+          set -o pipefail
+          echo "::notice::$(xcodebuild -version | tr '\n' ' ')"
           xcodebuild \
             -project SpatialPocket.xcodeproj \
             -scheme SpatialPocket \
@@ -29,13 +35,22 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            clean build
+            clean build | tee build.log
+
+      # Logs need a GitHub login; annotations don't, so what the compiler said is repeated there.
+      - name: Show compiler errors and ignored delegate methods
+        if: always()
+        run: |
+          show() { grep -hE "$2" build.log | sort -u | head -40 | awk '{printf "%s%%0A", $0}' | sed "s/^/::$1::/"; echo; }
+          show error "error:"
+          show warning "nearly matches|conflicts with"
 
       - name: Package IPA
         run: |
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/SpatialPocket.app Payload/
-          zip -r SpatialPocket.ipa Payload
+          zip -qr SpatialPocket.ipa Payload
+          echo "::notice::$(plutil -p Payload/SpatialPocket.app/Info.plist | grep -E 'Version|Identifier"|Microphone|DisplayName|Transport' | tr '\n' ';')"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4

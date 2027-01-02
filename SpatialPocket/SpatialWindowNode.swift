@@ -5,19 +5,6 @@ import AVFoundation
 import Photos
 import WebKit
 
-/// A window's four projected corners on screen.
-struct ScreenQuad {
-    var tl: CGPoint
-    var tr: CGPoint
-    var br: CGPoint
-    var bl: CGPoint
-
-    func maxDelta(to o: ScreenQuad) -> CGFloat {
-        max(max(hypot(tl.x - o.tl.x, tl.y - o.tl.y), hypot(tr.x - o.tr.x, tr.y - o.tr.y)),
-            max(hypot(br.x - o.br.x, br.y - o.br.y), hypot(bl.x - o.bl.x, bl.y - o.bl.y)))
-    }
-}
-
 /// Orientation of a flat surface: yaw about world-up (0 = facing +Z), then a small pitch (+ = facing up).
 struct SurfaceBasis {
     let right: SIMD3<Float>
