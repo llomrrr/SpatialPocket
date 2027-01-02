@@ -237,7 +237,7 @@ final class FloorGlowView: UIView {
     }
 }
 
-/// The colour a picture gives off at its edges, from an 8x8 thumbnail.
+/// The light a picture gives off at its edges, from an 8x8 thumbnail.
 enum EdgeLight {
     private static let side = 8
 
@@ -261,10 +261,7 @@ enum EdgeLight {
                 n += 1
             }
         }
-        let c = sum / n
-        let gray = (c.x + c.y + c.z) / 3
-        let vivid = SIMD3<Float>(repeating: gray) + (c - SIMD3<Float>(repeating: gray)) * 1.4 // averaging washes colours out
-        return simd_clamp(vivid, SIMD3<Float>(repeating: 0.04), SIMD3<Float>(repeating: 1))
+        return WindowLight.from(edges: sum / n)
     }
 
     private static let gpu = CIContext(options: [.cacheIntermediates: false])
@@ -726,7 +723,7 @@ struct SpatialAREngineView: UIViewRepresentable {
         }
 
         private func setupHome() {
-            homeNode.physicalWidth = 1.45
+            homeNode.physicalWidth = 1.2 // with the Back button it just fits a landscape phone's view
             homeNode.rootView.layer.anchorPoint = .zero
             homeNode.rootView.layer.position = .zero
             homeNode.setSize(HomePanelView.size)
@@ -1491,7 +1488,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             headTracker.recenter()
             drag = nil
             nodes.values.forEach { placeNodeInFront($0) }
-            if homeShown { placeNodeInFront(homeNode) }
+            if homeShown { placeHome() }
         }
 
         // MARK: - PC Share QR scan
@@ -1582,10 +1579,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             homeShown = open
             if appState.keyboardVisible { appState.keyboardVisible = false }
             if open {
-                placeNodeInFront(homeNode)
-                // Black mode: in front of where you look now, not where you last recentred.
-                homeNode.blackOffset = CGPoint(x: CGFloat(headTracker.deltaYaw) * leftStage.bounds.width * 1.15,
-                                               y: -CGFloat(headTracker.deltaPitch) * leftStage.bounds.height * 1.15)
+                placeHome()
                 home.show(.apps)
                 homeStage.isHidden = false
                 cursorWinPt = CGPoint(x: HomePanelView.size.width * 0.5, y: HomePanelView.size.height * 0.5)
@@ -1616,6 +1610,14 @@ struct SpatialAREngineView: UIViewRepresentable {
             }
             homeAnimator = leave
             leave.startAnimation()
+        }
+
+        private func placeHome() {
+            placeNodeInFront(homeNode)
+            homeNode.worldPos.y += 0.05 // centres the panel and the Back button below it as one
+            // Black mode: in front of where you look now, not where you last recentred.
+            homeNode.blackOffset = CGPoint(x: CGFloat(headTracker.deltaYaw) * leftStage.bounds.width * 1.15,
+                                           y: -CGFloat(headTracker.deltaPitch) * leftStage.bounds.height * 1.15)
         }
 
         private func setHomeVisible(_ on: Bool) {
@@ -1936,7 +1938,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                 // Back from Black mode with Home open: the old frame doesn't know where you look now, so wait for a new one.
                 if homeAwaitsCamera, now - frame.timestamp < 0.2 {
                     homeAwaitsCamera = false
-                    placeNodeInFront(homeNode)
+                    placeHome()
                 }
                 updateDrag(v, now: now)
                 followAnchors(frame, now: now)

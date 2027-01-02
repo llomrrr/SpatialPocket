@@ -20,7 +20,6 @@ settings:
     INFOPLIST_KEY_NSMicrophoneUsageDescription: "Lets web pages you open in DeepIn use the microphone, for example voice search."
     INFOPLIST_KEY_NSLocalNetworkUsageDescription: "DeepIn connects to the DeepIn PC app on your Wi-Fi to show your PC screen."
     INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Photo Library access is required to browse and display your photos and videos in the spatial gallery."
-    INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: "YES"
 targets:
   SpatialPocket:
     type: application
@@ -31,6 +30,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alaa.spatialpocket
         GENERATE_INFOPLIST_FILE: "YES"
+        INFOPLIST_FILE: Info-extra.plist # merged in: App Transport Security has no INFOPLIST_KEY_
         INFOPLIST_KEY_UIStatusBarHidden: "YES"
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown"

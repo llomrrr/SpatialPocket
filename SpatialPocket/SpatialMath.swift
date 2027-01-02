@@ -157,6 +157,19 @@ struct BlackRoom {
     }
 }
 
+// MARK: - Ambilight
+
+enum WindowLight {
+    /// Light given off by a picture whose edges average `c`. It takes the picture's hue and only a little of its
+    /// brightness: dark pages and letterboxed films would otherwise switch the glow and the floor light off.
+    static func from(edges c: SIMD3<Float>) -> SIMD3<Float> {
+        let white = SIMD3<Float>(repeating: 1)
+        let peak = max(c.x, max(c.y, c.z))
+        let hue: SIMD3<Float> = peak > 0.08 ? c / peak : white // nearly black has no hue worth showing
+        return (white + (hue - white) * 0.65) * (0.55 + 0.45 * peak)
+    }
+}
+
 // MARK: - Home grid
 
 enum Honeycomb {

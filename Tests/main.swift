@@ -66,6 +66,11 @@ check(near(ahead.earPosition(SIMD3<Float>(1, 0, 0), roll: quarter), SIMD3<Float>
       near(ahead.earPosition(SIMD3<Float>(1, 0, 0), roll: quarter), SIMD3<Float>(0, -1, 0)), "roll keeps the distance")
 check(ahead.earPosition(SIMD3<Float>(0, 1, 0), roll: 0.5).x < 0, "right ear down: what is overhead moves to the left ear")
 
+let dark = WindowLight.from(edges: .zero), red = WindowLight.from(edges: SIMD3<Float>(0.5, 0.02, 0.02))
+check(dark.min() >= 0.5 && dark.max() - dark.min() < 0.001, "a black page must still give neutral light: \(dark)")
+check(red.x > 2 * red.y && red.x > 0.7, "a red picture must look red: \(red)")
+check(WindowLight.from(edges: SIMD3<Float>(repeating: 1)).min() > 0.99, "a white page is white")
+
 check(Honeycomb.rows(13) == [4, 5, 4] && Honeycomb.rows(10) == [4, 5, 1] && Honeycomb.rows(0) == [], "honeycomb rows")
 
 // Addresses
