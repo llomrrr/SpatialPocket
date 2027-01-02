@@ -43,7 +43,7 @@ final class PCStreamView: UIView {
     /// The picture on screen, for the ambilight. nil before iOS 17.4, where it can't be read back: the light stays white.
     func currentFrame() -> CVPixelBuffer? {
         guard #available(iOS 17.4, *) else { return nil }
-        return client.displayLayer.sampleBufferRenderer.copyDisplayedPixelBuffer()
+        return client.displayLayer.sampleBufferRenderer.displayedPixelBuffer()
     }
 
     /// Must be called when the window closes, or the socket keeps running.

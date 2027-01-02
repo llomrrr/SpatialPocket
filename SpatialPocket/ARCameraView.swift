@@ -374,6 +374,7 @@ struct SpatialAREngineView: UIViewRepresentable {
         private var homeAnimator: UIViewPropertyAnimator?
         private var homeShown = false
         private var lastHomeSync: TimeInterval = 0
+        private var homeAwaitsCamera = false
 
         // One keyboard: it moves under whichever window is being typed in.
         private let keyboard = GlassKeyboardView(frame: CGRect(x: 0, y: 0, width: 820, height: 300))
@@ -913,6 +914,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                 arView.isHidden = true
                 leftGlowFloor.alpha = 1
                 drag = nil
+                nodes.values.forEach { $0.isHeld = false } // a drag in progress ends without its last event
             } else {
                 headTracker.stop()
                 arView.isHidden = false
@@ -920,6 +922,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                 // pause() keeps the configuration, so a nil check alone never resumes the camera after Black mode.
                 if arPaused, let cfg = arView.session.configuration {
                     arPaused = false
+                    homeAwaitsCamera = homeShown
                     arView.session.run(cfg)
                 } else if arView.session.configuration == nil {
                     startAR()
@@ -1930,6 +1933,11 @@ struct SpatialAREngineView: UIViewRepresentable {
                 roll = headTracker.roll(orientation)
             } else if let frame = arView.session.currentFrame {
                 let v = CameraView(camera: frame.camera, orientation: orientation, size: eye)
+                // Back from Black mode with Home open: the old frame doesn't know where you look now, so wait for a new one.
+                if homeAwaitsCamera, now - frame.timestamp < 0.2 {
+                    homeAwaitsCamera = false
+                    placeNodeInFront(homeNode)
+                }
                 updateDrag(v, now: now)
                 followAnchors(frame, now: now)
                 view = v
