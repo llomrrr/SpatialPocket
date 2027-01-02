@@ -8,6 +8,7 @@ final class GlassKeyboardView: UIView {
 
     private var isShift = false
     private var isNumbers = false
+    private var isArabic = false
     private let previewLabel = UILabel()
     private let keysStack = UIStackView()
     private(set) var currentText: String = ""
@@ -16,7 +17,15 @@ final class GlassKeyboardView: UIView {
         ["q","w","e","r","t","y","u","i","o","p"],
         ["a","s","d","f","g","h","j","k","l"],
         ["⇧","z","x","c","v","b","n","m","⌫"],
-        ["123","space",".com","Go"]
+        ["123","ع","space",".com","Go"]
+    ]
+
+    // No shift in Arabic: the hamza forms sit beside the space bar instead.
+    private let arabicRows: [[String]] = [
+        ["ض","ص","ث","ق","ف","غ","ع","ه","خ","ح","ج"],
+        ["ش","س","ي","ب","ل","ا","ت","ن","م","ك","ط"],
+        ["ذ","ئ","ء","ؤ","ر","لا","ى","ة","و","ز","ظ","د","⌫"],
+        ["123","EN","أ","إ","آ","space","؟",".com","Go"]
     ]
 
     private let numberRows: [[String]] = [
@@ -126,15 +135,17 @@ final class GlassKeyboardView: UIView {
             keysStack.removeArrangedSubview(v)
             v.removeFromSuperview()
         }
-        let rows = isNumbers ? numberRows : letterRows
+        let rows = isNumbers ? numberRows : (isArabic ? arabicRows : letterRows)
         for row in rows {
             let rowStack = UIStackView()
             rowStack.axis = .horizontal
             rowStack.spacing = 7
-            rowStack.distribution = .fillProportionally
-            for label in row {
+            rowStack.distribution = .fill
+            var letter: UIButton? // letters in a row share one width, whatever their shape
+            for (i, label) in row.enumerated() {
+                let isLanguage = i == 1 && (label == "ع" || label == "EN") && row[0] == "123"
                 let btn = UIButton(type: .custom)
-                let shown = (!isNumbers && isShift && label.count == 1) ? label.uppercased() : label
+                let shown = (!isNumbers && !isArabic && isShift && label.count == 1) ? label.uppercased() : label
                 btn.setTitle(shown, for: .normal)
                 btn.titleLabel?.font = .systemFont(ofSize: label == "space" ? 16 : 20, weight: .semibold)
                 btn.setTitleColor(label == "Go" ? .black : .white, for: .normal)
@@ -144,17 +155,27 @@ final class GlassKeyboardView: UIView {
                 btn.layer.cornerRadius = 12
                 btn.layer.borderWidth = 0.8
                 btn.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
-                btn.accessibilityIdentifier = label
+                btn.accessibilityIdentifier = isLanguage ? "language" : label
+                if isLanguage { btn.accessibilityLabel = isArabic ? "English keyboard" : "Arabic keyboard" }
                 btn.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
 
                 if label == "space" {
-                    btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
+                    btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
+                    btn.setContentHuggingPriority(.init(1), for: .horizontal) // takes whatever the other keys leave
                 } else if label == "Go" {
                     btn.widthAnchor.constraint(equalToConstant: 112).isActive = true
-                } else if label == "⇧" || label == "⌫" || label == "123" || label == "ABC" {
+                } else if label == "⇧" || label == "⌫" || label == "123" || label == "ABC" || label == ".com" || isLanguage {
                     btn.widthAnchor.constraint(equalToConstant: 76).isActive = true
                 }
                 rowStack.addArrangedSubview(btn)
+                if label.count <= 2, label != "Go", label != "⇧", label != "⌫", !isLanguage {
+                    if row.contains("space") {
+                        btn.widthAnchor.constraint(equalToConstant: 52).isActive = true
+                    } else if let first = letter {
+                        btn.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+                    }
+                    letter = letter ?? btn
+                }
             }
             keysStack.addArrangedSubview(rowStack)
         }
@@ -183,6 +204,7 @@ final class GlassKeyboardView: UIView {
         case "⇧": isShift.toggle(); rebuildKeys()
         case "123": isNumbers = true; rebuildKeys()
         case "ABC": isNumbers = false; rebuildKeys()
+        case "language": isArabic.toggle(); rebuildKeys()
         case "⌫":
             if !currentText.isEmpty { currentText.removeLast() }
             setPreviewText(currentText)
@@ -193,19 +215,10 @@ final class GlassKeyboardView: UIView {
             setPreviewText(currentText)
             onType?(" ")
         default:
-            let out = (!isNumbers && isShift && key.count == 1) ? key.uppercased() : key
+            let out = (!isNumbers && !isArabic && isShift && key.count == 1) ? key.uppercased() : key
             currentText.append(out)
             setPreviewText(currentText)
             onType?(out)
         }
-    }
-
-    @discardableResult
-    func pressAt(localPoint pt: CGPoint) -> Bool {
-        if let btn = hitTest(pt, with: nil) as? UIButton {
-            btn.sendActions(for: .touchUpInside)
-            return true
-        }
-        return false
     }
 }

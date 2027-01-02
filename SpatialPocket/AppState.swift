@@ -35,7 +35,7 @@ final class AppState: ObservableObject {
     @Published var activeWindowId: UUID?
     @Published var envMode: ViewEnvironmentMode = .ar
     @Published var isVRMode: Bool = false
-    @Published var showSettings: Bool = false
+    @Published var showHome: Bool = false
     @Published var cameraDim: Float = 0.0
     @Published var vrIPD: CGFloat = 0.0
     @Published var vrScale: CGFloat = 0.88
@@ -43,9 +43,15 @@ final class AppState: ObservableObject {
     @Published var screenCurve: CGFloat = 0.4
     @Published var ps4Connected: Bool = false
     @Published var keyboardVisible: Bool = false
+    @Published var ambilight: Bool = true
+    @Published var tiltEnabled: Bool = true
+    @Published var spatialAudio: Bool = true
+    @Published var webMicrophone: Bool = true
+    @Published var mixWebAudio: Bool = false
+    @Published var stabilization: Bool = true
 
     let recenterTrigger = PassthroughSubject<Void, Never>()
-    let toggleSettingsTrigger = PassthroughSubject<Void, Never>()
+    let toggleHomeTrigger = PassthroughSubject<Void, Never>()
     let toggleKeyboardTrigger = PassthroughSubject<Void, Never>()
     let settingsChangedTrigger = PassthroughSubject<Void, Never>()
 
@@ -58,10 +64,10 @@ final class AppState: ObservableObject {
         focus(model.id)
     }
 
-    /// Makes a window the active one and closes Settings.
+    /// Makes a window the active one and closes Home.
     func focus(_ id: UUID) {
         activeWindowId = id
-        showSettings = false
+        showHome = false
         settingsChangedTrigger.send()
     }
 
@@ -69,7 +75,7 @@ final class AppState: ObservableObject {
         open(SpatialWindowModel(isPrimary: false, kind: .web(url: url, isPortrait: isPortrait), title: title))
     }
 
-    /// Home button: this window takes over Gear, Settings and the 3D keyboard; its content keeps playing.
+    /// Home button: this window takes over the Gear; its content keeps playing.
     func promoteToPrimary(_ id: UUID) {
         guard let next = windows.first(where: { $0.id == id }), !next.isPrimary else { return }
         windows.forEach { $0.isPrimary = ($0.id == id) }
@@ -107,7 +113,7 @@ final class AppState: ObservableObject {
     func closeWindow(_ id: UUID) {
         guard let idx = windows.firstIndex(where: { $0.id == id }) else { return }
         if windows[idx].isPrimary {
-            showSettings = false
+            showHome = false
             recenterTrigger.send()
             return
         }

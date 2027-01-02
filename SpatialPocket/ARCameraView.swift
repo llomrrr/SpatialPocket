@@ -45,6 +45,7 @@ private struct CameraView {
     let size: CGSize
     let origin: SIMD3<Float>
     private let worldToCamera: simd_float4x4
+    private let worldToView: simd_float4x4 // upright for the current screen orientation, unlike the camera's own axes
 
     init(camera: ARCamera, orientation: UIInterfaceOrientation, size: CGSize) {
         self.camera = camera
@@ -53,6 +54,7 @@ private struct CameraView {
         let t = camera.transform.columns.3
         origin = SIMD3<Float>(t.x, t.y, t.z)
         worldToCamera = simd_inverse(camera.transform)
+        worldToView = camera.viewMatrix(for: orientation)
     }
 
     /// nil when any corner is behind (or nearly at) the camera.
@@ -66,6 +68,12 @@ private struct CameraView {
         guard let tl = corner(center - r + u), let tr = corner(center + r + u),
               let br = corner(center + r - u), let bl = corner(center - r - u) else { return nil }
         return ScreenQuad(tl: tl, tr: tr, br: br, bl: bl)
+    }
+
+    /// A world point as your ears meet it: +x right, +y up, -z ahead.
+    func earPosition(_ p: SIMD3<Float>) -> SIMD3<Float> {
+        let v = worldToView * SIMD4<Float>(p.x, p.y, p.z, 1)
+        return SIMD3<Float>(v.x, v.y, v.z)
     }
 
     /// World direction through a point of the eye's viewport. Uses the same viewport the windows are projected with
@@ -133,35 +141,139 @@ final class HeadRotationTracker {
         deltaYaw = SurfaceBasis.wrap(r.yaw - yaw) // turning right = clockwise from above = yaw decreasing -> positive
         deltaPitch = pitch - r.pitch              // looking up -> positive
     }
+
+    /// Head tilt toward a shoulder, right ear down = positive. Only sound uses it: Black windows stay level with the screen.
+    func roll(_ orientation: UIInterfaceOrientation) -> Float {
+        guard let g = motion.deviceMotion?.gravity else { return 0 }
+        let up = SIMD2<Float>(Float(-g.x), Float(-g.y))
+        guard simd_length(up) > 0.2 else { return 0 } // looking straight up or down: a tilt can't be told
+        let screenUp: SIMD2<Float>
+        switch orientation {
+        case .landscapeRight: screenUp = SIMD2<Float>(1, 0)
+        case .landscapeLeft: screenUp = SIMD2<Float>(-1, 0)
+        case .portraitUpsideDown: screenUp = SIMD2<Float>(0, -1)
+        default: screenUp = SIMD2<Float>(0, 1)
+        }
+        let screenRight = SIMD2<Float>(screenUp.y, -screenUp.x)
+        return atan2(-simd_dot(up, screenRight), simd_dot(up, screenUp))
+    }
 }
 
-// MARK: - Soft white floor glow for OLED Black mode
-final class SoftWhiteFloorGlowView: UIView {
-    private let grad = CAGradientLayer()
+// MARK: - Light on the invisible floor in OLED Black mode
+/// One pool of light per window, lying on the floor in perspective. The floor's matte grain is black on black:
+/// it only shows where light falls on it, so everywhere else stays pure #000000.
+final class FloorGlowView: UIView {
+    private final class Pool {
+        let light = CAGradientLayer()
+        let grain = CALayer()
+        var strength: Float = 0
+        var shown = SIMD4<Float>(repeating: 0) // colour and strength last drawn
+    }
+
+    private static let density: CGFloat = 220 // points per metre of floor
+    private static let tile: CGFloat = 128
+    private static let brightness: Float = 0.26
+    private var pools: [UUID: Pool] = [:]
+
+    /// Random specks of black, 0-55% opaque.
+    private static let grainColor: CGColor = {
+        let side = Int(FloorGlowView.tile)
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        for i in 0..<(side * side) { pixels[i * 4 + 3] = UInt8.random(in: 0...140) }
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let data = CGDataProvider(data: Data(pixels) as CFData),
+              let image = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: side * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info, provider: data, decode: nil,
+                                  shouldInterpolate: false, intent: .defaultIntent) else { return UIColor.clear.cgColor }
+        return UIColor(patternImage: UIImage(cgImage: image)).cgColor
+    }()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
-        grad.type = .radial
-        grad.colors = [
-            UIColor.white.withAlphaComponent(0.18).cgColor,
-            UIColor.white.withAlphaComponent(0.07).cgColor,
-            UIColor.clear.cgColor
-        ]
-        grad.locations = [0.0, 0.45, 1.0]
-        grad.startPoint = CGPoint(x: 0.5, y: 0.5)
-        grad.endPoint = CGPoint(x: 1.0, y: 1.0)
-        layer.addSublayer(grad)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        grad.frame = bounds
-        CATransaction.commit()
+    /// Called every frame inside a transaction without animations. `place` nil fades the light out.
+    func update(_ id: UUID, place: BlackRoom.Pool?, color: SIMD3<Float>) {
+        guard let p = pools[id] ?? (place == nil ? nil : makePool(id)) else { return }
+        p.strength += ((place?.strength ?? 0) - p.strength) * 0.14
+        p.light.isHidden = p.strength < 0.01
+        guard let place = place else { return }
+
+        let side = (CGFloat(place.radius) * 2 * Self.density).rounded()
+        if abs(p.light.bounds.width - side) > 2 { p.light.bounds = CGRect(x: 0, y: 0, width: side, height: side) }
+        let w = p.light.bounds.width
+        if let m = HomographySolver.computeTransform(width: w, height: w, quad: place.quad) { p.light.transform = m }
+        // One tile larger than the pool on each side, so sliding it never uncovers an edge.
+        let slide = (CGFloat(place.travel) * Self.density).truncatingRemainder(dividingBy: Self.tile)
+        p.grain.frame = CGRect(x: -Self.tile - slide, y: -Self.tile, width: w + Self.tile * 2, height: w + Self.tile * 2)
+
+        let next = SIMD4<Float>(color.x, color.y, color.z, p.strength)
+        guard simd_distance(next, p.shown) > 0.004 else { return }
+        p.shown = next
+        let tint = UIColor(red: CGFloat(color.x), green: CGFloat(color.y), blue: CGFloat(color.z), alpha: 1)
+        p.light.colors = [1, 0.44, 0.12, 0].map { (fall: Float) -> CGColor in
+            tint.withAlphaComponent(CGFloat(Self.brightness * p.strength * fall)).cgColor
+        }
+    }
+
+    func remove(_ id: UUID) { pools.removeValue(forKey: id)?.light.removeFromSuperlayer() }
+
+    private func makePool(_ id: UUID) -> Pool {
+        let p = Pool()
+        p.light.type = .radial
+        p.light.startPoint = CGPoint(x: 0.5, y: 0.5)
+        p.light.endPoint = CGPoint(x: 1, y: 1)
+        p.light.locations = [0, 0.4, 0.75, 1]
+        p.light.anchorPoint = .zero
+        p.light.position = .zero
+        p.grain.backgroundColor = Self.grainColor
+        p.light.addSublayer(p.grain)
+        layer.addSublayer(p.light)
+        pools[id] = p
+        return p
+    }
+}
+
+/// The colour a picture gives off at its edges, from an 8x8 thumbnail.
+enum EdgeLight {
+    private static let side = 8
+
+    static func color(of image: CGImage) -> SIMD3<Float>? {
+        var px = [UInt8](repeating: 0, count: side * side * 4)
+        let drawn = px.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(data: raw.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard drawn else { return nil }
+        var sum = SIMD3<Float>(repeating: 0)
+        var n: Float = 0
+        for y in 0..<side {
+            for x in 0..<side where x == 0 || y == 0 || x == side - 1 || y == side - 1 {
+                let i = (y * side + x) * 4
+                sum += SIMD3<Float>(Float(px[i]), Float(px[i + 1]), Float(px[i + 2])) / 255
+                n += 1
+            }
+        }
+        let c = sum / n
+        let gray = (c.x + c.y + c.z) / 3
+        let vivid = SIMD3<Float>(repeating: gray) + (c - SIMD3<Float>(repeating: gray)) * 1.4 // averaging washes colours out
+        return simd_clamp(vivid, SIMD3<Float>(repeating: 0.04), SIMD3<Float>(repeating: 1))
+    }
+
+    private static let gpu = CIContext(options: [.cacheIntermediates: false])
+
+    static func color(of buffer: CVPixelBuffer) -> SIMD3<Float>? {
+        let full = CIImage(cvPixelBuffer: buffer)
+        guard full.extent.width > 0, full.extent.height > 0 else { return nil }
+        let small = full.transformed(by: CGAffineTransform(scaleX: 16 / full.extent.width, y: 16 / full.extent.height))
+        return gpu.createCGImage(small, from: CGRect(x: 0, y: 0, width: 16, height: 16)).flatMap { color(of: $0) }
     }
 }
 
@@ -200,291 +312,6 @@ final class VRLensOverlayView: UIView {
     }
 }
 
-// MARK: - Pure UIKit Settings Panel (100% Touch + PS4 + Mouse clickable)
-final class PrimarySettingsPanelView: UIView {
-    var onAction: ((String) -> Void)?
-    var onCameraDim: ((Float) -> Void)?
-    var onVRIPD: ((CGFloat) -> Void)?
-    var onVRScale: ((CGFloat) -> Void)?
-    var onVRCurve: ((CGFloat) -> Void)?
-    var onScreenCurve: ((CGFloat) -> Void)?
-
-    private let envBtn = UIButton(type: .custom)
-    private let vrBtn = UIButton(type: .custom)
-    private let ps4Badge = UILabel()
-    private let dimSlider = UISlider()
-    private let ipdSlider = UISlider()
-    private let sizeSlider = UISlider()
-    private let curveSlider = UISlider()
-    private let screenCurveSlider = UISlider()
-
-    private let dimValue = UILabel()
-    private let ipdValue = UILabel()
-    private let sizeValue = UILabel()
-    private let curveValue = UILabel()
-    private let screenCurveValue = UILabel()
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        setup()
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    private func setup() {
-        backgroundColor = .clear
-        layer.cornerRadius = 24
-        layer.masksToBounds = true
-        layer.borderWidth = 1.0
-        layer.borderColor = UIColor.white.withAlphaComponent(0.24).cgColor
-
-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
-        blur.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(blur)
-
-        let tint = UIView()
-        tint.backgroundColor = UIColor.black.withAlphaComponent(0.42)
-        tint.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(tint)
-
-        let scroll = UIScrollView()
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(scroll)
-
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(stack)
-
-        let header = UIStackView()
-        header.axis = .horizontal
-        header.alignment = .center
-        header.spacing = 10
-
-        let title = UILabel()
-        title.text = "DeepIn Settings"
-        title.font = .systemFont(ofSize: 22, weight: .bold)
-        title.textColor = .white
-
-        ps4Badge.text = "PS4: Off"
-        ps4Badge.font = .systemFont(ofSize: 12, weight: .bold)
-        ps4Badge.textColor = UIColor.white.withAlphaComponent(0.85)
-        ps4Badge.backgroundColor = UIColor.white.withAlphaComponent(0.14)
-        ps4Badge.layer.cornerRadius = 11
-        ps4Badge.clipsToBounds = true
-        ps4Badge.textAlignment = .center
-        ps4Badge.widthAnchor.constraint(equalToConstant: 88).isActive = true
-        ps4Badge.heightAnchor.constraint(equalToConstant: 24).isActive = true
-
-        let doneBtn = makePillButton(title: "Done", actionId: "done", accent: true)
-        doneBtn.widthAnchor.constraint(equalToConstant: 84).isActive = true
-
-        header.addArrangedSubview(title)
-        header.addArrangedSubview(UIView())
-        header.addArrangedSubview(ps4Badge)
-        header.addArrangedSubview(doneBtn)
-        stack.addArrangedSubview(header)
-
-        let row1 = UIStackView()
-        row1.axis = .horizontal
-        row1.spacing = 10
-        row1.distribution = .fillEqually
-        [makePillButton(title: "YouTube", actionId: "youtube"),
-         makePillButton(title: "Instagram", actionId: "instagram"),
-         makePillButton(title: "Gallery", actionId: "gallery"),
-         makePillButton(title: "Web", actionId: "web"),
-         makePillButton(title: "Spotify", actionId: "spotify"),
-         makePillButton(title: "Gemini", actionId: "gemini"),
-         makePillButton(title: "PC Share", actionId: "pc_share")].forEach { row1.addArrangedSubview($0) }
-        stack.addArrangedSubview(row1)
-
-        let row2 = UIStackView()
-        row2.axis = .horizontal
-        row2.spacing = 10
-        row2.distribution = .fillEqually
-        configurePill(envBtn, title: "Mode: AR", accent: false)
-        envBtn.accessibilityIdentifier = "toggle_env"
-        envBtn.addTarget(self, action: #selector(buttonAction(_:)), for: .touchUpInside)
-
-        configurePill(vrBtn, title: "Enter VR", accent: false)
-        vrBtn.accessibilityIdentifier = "toggle_vr"
-        vrBtn.addTarget(self, action: #selector(buttonAction(_:)), for: .touchUpInside)
-
-        [envBtn, vrBtn,
-         makePillButton(title: "Keyboard", actionId: "keyboard"),
-         makePillButton(title: "Recenter", actionId: "recenter")].forEach { row2.addArrangedSubview($0) }
-        stack.addArrangedSubview(row2)
-
-        // Side by side, so every control stays on the panel: the PS4 cursor can't scroll it.
-        let looks = UIStackView(arrangedSubviews: [
-            makeSliderRow(label: "Camera Brightness", slider: dimSlider, valueLabel: dimValue, min: 0, max: 0.95, tag: 1),
-            makeSliderRow(label: "Screen Curve", slider: screenCurveSlider, valueLabel: screenCurveValue, min: 0, max: 1, tag: 5)
-        ])
-        looks.axis = .horizontal
-        looks.spacing = 10
-        looks.distribution = .fillEqually
-        stack.addArrangedSubview(looks)
-        stack.addArrangedSubview(makeSliderRow(label: "VR Eye Gap (IPD)", slider: ipdSlider, valueLabel: ipdValue, min: -80, max: 80, tag: 2))
-        stack.addArrangedSubview(makeSliderRow(label: "VR Screen Size", slider: sizeSlider, valueLabel: sizeValue, min: 0.55, max: 1.35, tag: 3))
-        stack.addArrangedSubview(makeSliderRow(label: "VR Lens Curve", slider: curveSlider, valueLabel: curveValue, min: 0.0, max: 0.45, tag: 4))
-
-        NSLayoutConstraint.activate([
-            blur.topAnchor.constraint(equalTo: topAnchor),
-            blur.bottomAnchor.constraint(equalTo: bottomAnchor),
-            blur.leadingAnchor.constraint(equalTo: leadingAnchor),
-            blur.trailingAnchor.constraint(equalTo: trailingAnchor),
-            tint.topAnchor.constraint(equalTo: topAnchor),
-            tint.bottomAnchor.constraint(equalTo: bottomAnchor),
-            tint.leadingAnchor.constraint(equalTo: leadingAnchor),
-            tint.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: topAnchor, constant: 18),
-            scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -18),
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 22),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -22),
-            stack.topAnchor.constraint(equalTo: scroll.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
-            stack.widthAnchor.constraint(equalTo: scroll.widthAnchor)
-        ])
-    }
-
-    private func configurePill(_ btn: UIButton, title: String, accent: Bool) {
-        btn.setTitle(title, for: .normal)
-        btn.titleLabel?.font = .systemFont(ofSize: 15, weight: .bold)
-        btn.setTitleColor(accent ? .black : .white, for: .normal)
-        btn.backgroundColor = accent ? UIColor.white.withAlphaComponent(0.92) : UIColor.white.withAlphaComponent(0.16)
-        btn.layer.cornerRadius = 16
-        btn.layer.borderWidth = 1
-        btn.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
-        btn.heightAnchor.constraint(equalToConstant: 44).isActive = true
-        btn.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:))))
-    }
-
-    private func makePillButton(title: String, actionId: String, accent: Bool = false) -> UIButton {
-        let btn = UIButton(type: .custom)
-        configurePill(btn, title: title, accent: accent)
-        btn.accessibilityIdentifier = actionId
-        btn.addTarget(self, action: #selector(buttonAction(_:)), for: .touchUpInside)
-        return btn
-    }
-
-    private func makeSliderRow(label: String, slider: UISlider, valueLabel: UILabel, min: Float, max: Float, tag: Int) -> UIView {
-        let wrap = UIView()
-        wrap.backgroundColor = UIColor.white.withAlphaComponent(0.08)
-        wrap.layer.cornerRadius = 14
-        wrap.heightAnchor.constraint(equalToConstant: 54).isActive = true
-
-        let lbl = UILabel()
-        lbl.text = label
-        lbl.font = .systemFont(ofSize: 14, weight: .semibold)
-        lbl.textColor = .white
-        lbl.translatesAutoresizingMaskIntoConstraints = false
-
-        valueLabel.font = .systemFont(ofSize: 13, weight: .bold)
-        valueLabel.textColor = UIColor.white.withAlphaComponent(0.8)
-        valueLabel.textAlignment = .right
-        valueLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        slider.minimumValue = min
-        slider.maximumValue = max
-        slider.minimumTrackTintColor = .white
-        slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.25)
-        slider.tag = tag
-        slider.translatesAutoresizingMaskIntoConstraints = false
-        slider.addTarget(self, action: #selector(sliderChanged(_:)), for: .valueChanged)
-
-        wrap.addSubview(lbl)
-        wrap.addSubview(valueLabel)
-        wrap.addSubview(slider)
-
-        NSLayoutConstraint.activate([
-            lbl.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 7),
-            lbl.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 14),
-            valueLabel.centerYAnchor.constraint(equalTo: lbl.centerYAnchor),
-            valueLabel.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -14),
-            slider.topAnchor.constraint(equalTo: lbl.bottomAnchor, constant: 2),
-            slider.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 14),
-            slider.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -14)
-        ])
-        return wrap
-    }
-
-    func sync(from state: AppState) {
-        envBtn.setTitle("Mode: \(state.envMode.rawValue)", for: .normal)
-        vrBtn.setTitle(state.isVRMode ? "Exit VR" : "Enter VR", for: .normal)
-        vrBtn.backgroundColor = state.isVRMode ? UIColor.systemCyan.withAlphaComponent(0.85) : UIColor.white.withAlphaComponent(0.16)
-        vrBtn.setTitleColor(state.isVRMode ? .black : .white, for: .normal)
-        ps4Badge.text = state.ps4Connected ? "PS4: ON" : "PS4: Off"
-        ps4Badge.textColor = state.ps4Connected ? .systemGreen : UIColor.white.withAlphaComponent(0.75)
-
-        dimSlider.value = state.cameraDim
-        dimValue.text = "\(Int((1.0 - state.cameraDim) * 100))%"
-        ipdSlider.value = Float(state.vrIPD)
-        ipdValue.text = "\(Int(state.vrIPD))"
-        sizeSlider.value = Float(state.vrScale)
-        sizeValue.text = String(format: "%.2fx", state.vrScale)
-        curveSlider.value = Float(state.vrCurve)
-        curveValue.text = String(format: "%.2f", state.vrCurve)
-        screenCurveSlider.value = Float(state.screenCurve)
-        screenCurveValue.text = "\(Int((state.screenCurve * 100).rounded()))%"
-    }
-
-    @objc private func handleHover(_ gr: UIHoverGestureRecognizer) {
-        guard let v = gr.view else { return }
-        UIView.animate(withDuration: 0.12) {
-            v.layer.borderColor = (gr.state == .began || gr.state == .changed)
-                ? UIColor.systemCyan.cgColor
-                : UIColor.white.withAlphaComponent(0.18).cgColor
-        }
-    }
-
-    @objc private func buttonAction(_ sender: UIButton) {
-        let orig = sender.backgroundColor
-        UIView.animate(withDuration: 0.08, animations: {
-            sender.transform = CGAffineTransform(scaleX: 0.95, y: 0.95)
-            sender.backgroundColor = UIColor.white.withAlphaComponent(0.45)
-        }) { _ in
-            UIView.animate(withDuration: 0.12) {
-                sender.transform = .identity
-                sender.backgroundColor = orig
-            }
-        }
-        onAction?(sender.accessibilityIdentifier ?? "")
-    }
-
-    @objc private func sliderChanged(_ sender: UISlider) {
-        switch sender.tag {
-        case 1: dimValue.text = "\(Int((1.0 - sender.value) * 100))%"; onCameraDim?(sender.value)
-        case 2: ipdValue.text = "\(Int(sender.value))"; onVRIPD?(CGFloat(sender.value))
-        case 3: sizeValue.text = String(format: "%.2fx", sender.value); onVRScale?(CGFloat(sender.value))
-        case 4: curveValue.text = String(format: "%.2f", sender.value); onVRCurve?(CGFloat(sender.value))
-        case 5: screenCurveValue.text = "\(Int((sender.value * 100).rounded()))%"; onScreenCurve?(CGFloat(sender.value))
-        default: break
-        }
-    }
-
-    @discardableResult
-    func pressAt(localPoint pt: CGPoint) -> Bool {
-        if let btn = hitTest(pt, with: nil) as? UIButton {
-            btn.sendActions(for: .touchUpInside)
-            return true
-        }
-        for s in [dimSlider, screenCurveSlider, ipdSlider, sizeSlider, curveSlider] {
-            let f = s.convert(s.bounds.insetBy(dx: -8, dy: -20), to: self)
-            if f.contains(pt) {
-                let spt = s.convert(pt, from: self)
-                let frac = max(0, min(1, Float(spt.x / max(s.bounds.width, 1))))
-                s.value = s.minimumValue + frac * (s.maximumValue - s.minimumValue)
-                s.sendActions(for: .valueChanged)
-                return true
-            }
-        }
-        return false
-    }
-}
-
 // MARK: - Main AR / Black / VR Engine (Full v2.4.5 Release)
 struct SpatialAREngineView: UIViewRepresentable {
     @EnvironmentObject var appState: AppState
@@ -502,7 +329,7 @@ struct SpatialAREngineView: UIViewRepresentable {
         context.coordinator.syncFromState()
     }
 
-    final class Coordinator: NSObject, ARSessionDelegate, WKScriptMessageHandler, WKNavigationDelegate {
+    final class Coordinator: NSObject, ARSessionDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         let appState: AppState
         private var cancellables = Set<AnyCancellable>()
 
@@ -510,7 +337,7 @@ struct SpatialAREngineView: UIViewRepresentable {
         private let leftEye = UIView()
         private let arView = ARView(frame: .zero)
         private let leftDimView = UIView()
-        private let leftGlowFloor = SoftWhiteFloorGlowView()
+        private let leftGlowFloor = FloorGlowView()
         private let leftStage = UIView()
 
         // Pure live-screen copy on Right Eye (ReplayKit left-half crop!)
@@ -538,9 +365,23 @@ struct SpatialAREngineView: UIViewRepresentable {
         private var nodes: [UUID: SpatialWindowNode] = [:]
         private var primaryNode: SpatialWindowNode? { nodes.values.first(where: { $0.model.isPrimary }) }
 
-        // One Settings panel and one keyboard: they move to whichever window is primary.
-        private let settingsPanel = PrimarySettingsPanelView(frame: CGRect(x: 0, y: 0, width: 960, height: 540))
+        // Home (app icons + Settings): its own 3D panel above the windows, which keep running behind it.
+        private let homeNode = SpatialWindowNode(model: SpatialWindowModel(isPrimary: true, kind: .web(url: ""), title: "Home"))
+        private let home = HomePanelView(store: ShortcutStore())
+        private let backBtn = UIButton(type: .custom)
+        private let homeStage = UIView()
+        private let veil = UIVisualEffectView(effect: nil)
+        private var homeAnimator: UIViewPropertyAnimator?
+        private var homeShown = false
+        private var lastHomeSync: TimeInterval = 0
+
+        // One keyboard: it moves under whichever window is being typed in.
         private let keyboard = GlassKeyboardView(frame: CGRect(x: 0, y: 0, width: 820, height: 300))
+
+        private let spatialAudio = SpatialAudioEngine()
+        private var isMicSession = false
+        private var micAskedAt: TimeInterval = -100
+        private var lastAnchorCheck: TimeInterval = 0
 
         // Inputs of the last eye layout, to skip identical passes
         private struct EyeLayout: Equatable {
@@ -768,7 +609,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             self.appState = appState
             super.init()
             appState.recenterTrigger.sink { [weak self] in self?.recenterAll() }.store(in: &cancellables)
-            appState.toggleSettingsTrigger.sink { [weak self] in self?.toggleSettings() }.store(in: &cancellables)
+            appState.toggleHomeTrigger.sink { [weak self] in self?.toggleHome() }.store(in: &cancellables)
             appState.toggleKeyboardTrigger.sink { [weak self] in self?.toggleKeyboard() }.store(in: &cancellables)
             appState.settingsChangedTrigger.sink { [weak self] in self?.syncFromState() }.store(in: &cancellables)
             setupGameController()
@@ -799,6 +640,12 @@ struct SpatialAREngineView: UIViewRepresentable {
 
             leftStage.backgroundColor = .clear
             leftEye.addSubview(leftStage)
+
+            veil.isHidden = true
+            veil.isUserInteractionEnabled = false
+            leftEye.addSubview(veil)
+            homeStage.isHidden = true
+            leftEye.addSubview(homeStage)
 
             rightEyeView.backgroundColor = .black
             rightEyeView.clipsToBounds = true
@@ -841,7 +688,9 @@ struct SpatialAREngineView: UIViewRepresentable {
             cursorDot.isHidden = true
             leftEye.addSubview(cursorDot)
 
-            setupPrimaryChrome()
+            AppAudio.configure(recording: false)
+            setupHome()
+            setupKeyboard()
             startAR()
             syncFromState()
 
@@ -875,60 +724,103 @@ struct SpatialAREngineView: UIViewRepresentable {
             syncFromState()
         }
 
-        private func setupPrimaryChrome() {
-            settingsPanel.alpha = 0
-            settingsPanel.isHidden = true
-            settingsPanel.onAction = { [weak self] act in self?.handleSettingsAction(act) }
-            settingsPanel.onCameraDim = { [weak self] v in self?.appState.cameraDim = v; self?.syncFromState() }
-            settingsPanel.onVRIPD = { [weak self] v in self?.appState.vrIPD = v; self?.layoutEyes() }
-            settingsPanel.onVRScale = { [weak self] v in self?.appState.vrScale = v }
-            settingsPanel.onVRCurve = { [weak self] v in self?.appState.vrCurve = v; self?.layoutEyes() }
-            settingsPanel.onScreenCurve = { [weak self] v in
-                guard let self = self else { return }
-                self.appState.screenCurve = v
-                for node in self.nodes.values { node.applyCurve(v, keyboardFrame: self.keyboardFrame(on: node)) }
-            }
+        private func setupHome() {
+            homeNode.physicalWidth = 1.45
+            homeNode.rootView.layer.anchorPoint = .zero
+            homeNode.rootView.layer.position = .zero
+            homeNode.setSize(HomePanelView.size)
+            homeNode.rootView.addSubview(home)
+            homeStage.addSubview(homeNode.rootView)
 
-            keyboard.alpha = 0
-            keyboard.isHidden = true
-            keyboard.onType = { [weak self] ch in self?.sendTextToActiveWeb(ch) }
-            keyboard.onBackspace = { [weak self] in self?.sendBackspaceToActiveWeb() }
-            keyboard.onSubmit = { [weak self] in self?.sendSubmitToActiveWeb() }
-            keyboard.onDismiss = { [weak self] in
-                self?.appState.keyboardVisible = false
-                self?.syncFromState()
+            backBtn.frame = CGRect(x: HomePanelView.size.width * 0.5 - 32, y: HomePanelView.size.height + 20, width: 64, height: 64)
+            backBtn.setImage(UIImage(systemName: "macwindow", withConfiguration: UIImage.SymbolConfiguration(pointSize: 24, weight: .semibold)), for: .normal)
+            backBtn.accessibilityLabel = "Back to Screen"
+            backBtn.tintColor = .white
+            backBtn.layer.cornerRadius = 32
+            backBtn.layer.borderWidth = 1
+            backBtn.layer.borderColor = UIColor.white.withAlphaComponent(0.3).cgColor
+            backBtn.clipsToBounds = true
+            let glass = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
+            glass.frame = backBtn.bounds
+            glass.isUserInteractionEnabled = false
+            backBtn.insertSubview(glass, at: 0)
+            if let icon = backBtn.imageView { backBtn.bringSubviewToFront(icon) }
+            backBtn.alpha = 0
+            backBtn.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleBtnHover(_:))))
+            backBtn.addAction(UIAction { [weak self] _ in self?.closeHome() }, for: .touchUpInside)
+            homeNode.rootView.addSubview(backBtn)
+
+            home.onAction = { [weak self] act in self?.handleHomeAction(act) }
+            home.onOpenShortcut = { [weak self] s in self?.appState.openWeb(s.url.absoluteString, title: s.title) }
+            home.onTyping = { [weak self] in
+                guard let self = self else { return }
+                let typing = self.home.page == .addShortcut
+                if self.appState.keyboardVisible != typing { self.appState.keyboardVisible = typing }
+                self.backBtn.isHidden = typing
+                self.updateKeyboardVisibility()
+                if typing { self.keyboard.setPreviewText(self.home.typedText) }
+            }
+            home.settings.onSlider = { [weak self] kind, v in
+                guard let self = self else { return }
+                switch kind {
+                case .brightness: self.appState.cameraDim = 1 - v; self.syncFromState()
+                case .eyeGap: self.appState.vrIPD = CGFloat(v); self.layoutEyes()
+                case .vrSize: self.appState.vrScale = CGFloat(v)
+                case .lensCurve: self.appState.vrCurve = CGFloat(v); self.layoutEyes()
+                case .screenCurve:
+                    self.appState.screenCurve = CGFloat(v)
+                    for node in self.nodes.values where !node.isMorphing {
+                        node.applyCurve(CGFloat(v), keyboardFrame: self.keyboardFrame(on: node))
+                    }
+                }
             }
         }
 
-        /// Hands Gear, Settings and the keyboard to the primary window without touching either window's content.
-        private func attachPrimaryChrome() {
-            for node in nodes.values {
-                node.gearBtn.isHidden = !node.model.isPrimary
-                node.homeBtn.isHidden = node.model.isPrimary
+        private func setupKeyboard() {
+            keyboard.alpha = 0
+            keyboard.isHidden = true
+            keyboard.onType = { [weak self] ch in
+                guard let self = self else { return }
+                if self.homeShown { self.home.typeText(ch) } else { self.sendTextToActiveWeb(ch) }
             }
-            guard let node = primaryNode, settingsPanel.superview !== node.rootView else { return }
-
-            // Any window can be primary now, so narrow or short ones get a panel wider than themselves.
-            let w = max(node.baseWidth, 760)
-            let h = max(540, min(node.screenHeight, 600))
-            settingsPanel.frame = CGRect(x: (node.baseWidth - w) * 0.5, y: min((node.screenHeight - h) * 0.5, node.screenHeight - h), width: w, height: h)
-            if !appState.showSettings {
-                settingsPanel.alpha = 0
-                settingsPanel.isHidden = true
+            keyboard.onBackspace = { [weak self] in
+                guard let self = self else { return }
+                if self.homeShown { self.home.backspace() } else { self.sendBackspaceToActiveWeb() }
             }
-            node.rootView.addSubview(settingsPanel)
+            keyboard.onSubmit = { [weak self] in
+                guard let self = self else { return }
+                if self.homeShown { self.home.submit() } else { self.sendSubmitToActiveWeb() }
+            }
+            keyboard.onDismiss = { [weak self] in
+                guard let self = self else { return }
+                if self.homeShown { self.home.show(.apps) } else { self.appState.keyboardVisible = false }
+                self.syncFromState()
+            }
+        }
 
-            keyboard.frame = CGRect(x: (node.baseWidth - 820) * 0.5, y: node.screenHeight + 58, width: 820, height: 300)
-            node.rootView.addSubview(keyboard)
-            refreshShadows()
+        /// The window the keys go to: Home while a shortcut is being added, else the web window in use.
+        private var keyboardNode: SpatialWindowNode? { homeShown ? homeNode : (activeWebNode() ?? primaryNode) }
+
+        private func placeKeyboard() {
+            guard let node = keyboardNode else { return }
+            if keyboard.superview !== node.rootView {
+                node.rootView.addSubview(keyboard)
+                node.rootView.superview?.bringSubviewToFront(node.rootView) // another window must not cover the keys
+                refreshShadows()
+            }
+            if node === homeNode {
+                keyboard.frame.origin = HomePanelView.keyboardOrigin
+            } else {
+                keyboard.frame.origin = CGPoint(x: (node.baseWidth - keyboard.bounds.width) * 0.5, y: node.screenHeight + 58)
+            }
         }
 
         private func keyboardFrame(on node: SpatialWindowNode) -> CGRect? {
-            node.model.isPrimary && appState.keyboardVisible ? keyboard.frame : nil
+            appState.keyboardVisible && keyboard.superview === node.rootView ? keyboard.frame : nil
         }
 
         private func refreshShadows() {
-            for node in nodes.values { node.updateShadow(keyboardFrame: keyboardFrame(on: node)) }
+            for node in nodes.values where !node.isMorphing { node.updateShadow(keyboardFrame: keyboardFrame(on: node)) }
         }
 
         private func startAR() {
@@ -972,6 +864,8 @@ struct SpatialAREngineView: UIViewRepresentable {
             let layout = EyeLayout(bounds: bounds, vr: vr, ipd: appState.vrIPD, curve: appState.vrCurve)
             guard layout != lastEyeLayout else { return }
             lastEyeLayout = layout
+            nodes.values.forEach { $0.invalidate() }
+            homeNode.invalidate()
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -995,16 +889,14 @@ struct SpatialAREngineView: UIViewRepresentable {
             arView.frame = leftEye.bounds
             leftDimView.frame = leftEye.bounds
             leftStage.frame = leftEye.bounds
+            veil.frame = leftEye.bounds
+            homeStage.frame = leftEye.bounds
+            leftGlowFloor.frame = leftEye.bounds
             scanOverlay.frame = leftEye.bounds
             let boxSide = min(leftEye.bounds.width, leftEye.bounds.height) * 0.5
             scanBox.frame = CGRect(x: (leftEye.bounds.width - boxSide) * 0.5, y: (leftEye.bounds.height - boxSide) * 0.5 - 20,
                                    width: boxSide, height: boxSide)
             scanLabel.frame = CGRect(x: 0, y: scanBox.frame.maxY + 14, width: leftEye.bounds.width, height: 48)
-
-            let glowW = leftEye.bounds.width * 0.85
-            let glowH: CGFloat = vr ? 130 : 210
-            leftGlowFloor.frame = CGRect(x: (leftEye.bounds.width - glowW) * 0.5, y: leftEye.bounds.height - glowH - 10, width: glowW, height: glowH)
-
             CATransaction.commit()
         }
 
@@ -1040,6 +932,8 @@ struct SpatialAREngineView: UIViewRepresentable {
             for (id, node) in nodes where !currentIds.contains(id) {
                 if drag?.id == id { drag = nil }
                 if let anc = node.anchor { arView.session.remove(anchor: anc) }
+                if let voice = node.voice { spatialAudio.remove(voice) }
+                leftGlowFloor.remove(id)
                 node.teardown()
                 nodes.removeValue(forKey: id)
             }
@@ -1050,10 +944,15 @@ struct SpatialAREngineView: UIViewRepresentable {
                 leftStage.addSubview(node.rootView)
             }
 
-            attachPrimaryChrome()
-            settingsPanel.sync(from: appState)
-            updateSettingsVisibility()
+            for node in nodes.values {
+                node.gearBtn.isHidden = !node.model.isPrimary
+                node.homeBtn.isHidden = node.model.isPrimary
+                node.tiltStrips.forEach { $0.isHidden = !appState.tiltEnabled }
+            }
+            syncSettings()
+            updateHomeVisibility()
             updateKeyboardVisibility()
+            updateAudioSession()
         }
 
         private func buildNode(for model: SpatialWindowModel) -> SpatialWindowNode {
@@ -1061,13 +960,12 @@ struct SpatialAREngineView: UIViewRepresentable {
 
             switch model.kind {
             case .web(_, let isPortrait):
-                node.baseWidth = isPortrait ? 500 : 960
-                node.screenHeight = isPortrait ? 888 : 540
+                let size = isPortrait ? SpatialWindowNode.portrait : SpatialWindowNode.landscape
+                node.baseWidth = size.width
+                node.screenHeight = size.height
                 node.physicalWidth = isPortrait ? 0.72 : 1.45
             case .gallery, .pcStream:
-                node.baseWidth = 960
-                node.screenHeight = 540
-                node.physicalWidth = 1.45
+                break // 16:9, the default
             case .localMedia(_, _, let aspect):
                 let safeAspect = max(0.35, min(2.8, aspect))
                 if safeAspect < 1.0 {
@@ -1083,57 +981,45 @@ struct SpatialAREngineView: UIViewRepresentable {
 
             node.rootView.layer.anchorPoint = .zero
             node.rootView.layer.position = .zero
-            node.rootView.frame = CGRect(x: 0, y: 0, width: node.baseWidth, height: node.screenHeight + 365)
+            let size = CGSize(width: node.baseWidth, height: node.screenHeight)
+            node.setSize(size)
             node.rootView.backgroundColor = .clear
 
-            node.screenWrap.frame = CGRect(x: 0, y: 0, width: node.baseWidth, height: node.screenHeight)
             node.screenWrap.backgroundColor = UIColor(red: 0.04, green: 0.04, blue: 0.06, alpha: 1)
             node.rootView.addSubview(node.screenWrap)
             node.installSurfaceLayers()
 
-            // Soft white neon drop shadow
+            // Soft neon glow: white, or the picture's own colour with Ambilight
             node.rootView.layer.shadowColor = UIColor.white.cgColor
-            node.rootView.layer.shadowOpacity = 0.28
             node.rootView.layer.shadowRadius = 22
             node.rootView.layer.shadowOffset = .zero
 
-            let barY = node.screenHeight + 12
-            let pillW = min(node.baseWidth * 0.42, 240)
-            node.dragPill.frame = CGRect(x: (node.baseWidth - pillW) * 0.5, y: barY + 12, width: pillW, height: 8)
             node.dragPill.backgroundColor = UIColor.white.withAlphaComponent(0.75)
             node.dragPill.layer.cornerRadius = 4
-            node.dragPill.isUserInteractionEnabled = true
             node.dragPill.layer.shadowColor = UIColor.systemCyan.cgColor // wall-snap glow, off until snapped
             node.dragPill.layer.shadowRadius = 10
             node.dragPill.layer.shadowOpacity = 0
             node.dragPill.layer.shadowOffset = .zero
-            node.dragPill.layer.shadowPath = UIBezierPath(roundedRect: node.dragPill.bounds, cornerRadius: 4).cgPath
             node.rootView.addSubview(node.dragPill)
-            node.applyCurve(appState.screenCurve, keyboardFrame: nil)
 
             // Hit area around drag pill for smooth dragging
-            let dragHandle = UIView(frame: CGRect(x: node.dragPill.frame.minX - 16, y: barY - 6, width: pillW + 32, height: 44))
-            dragHandle.backgroundColor = .clear
-            dragHandle.accessibilityIdentifier = model.id.uuidString
-            let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDragPill(_:)))
-            dragHandle.addGestureRecognizer(pan)
-            dragHandle.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handlePillHover(_:))))
-            node.rootView.addSubview(dragHandle)
+            node.dragHandle.accessibilityIdentifier = model.id.uuidString
+            node.dragHandle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleDragPill(_:))))
+            node.dragHandle.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handlePillHover(_:))))
+            node.rootView.addSubview(node.dragHandle)
 
             // Resize arc outside the bottom-right corner
-            let handle = CornerResizeHandle(corner: CGPoint(x: node.baseWidth, y: node.screenHeight), cornerRadius: SpatialWindowNode.cornerRadius)
-            handle.accessibilityIdentifier = model.id.uuidString
-            handle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleResize(_:))))
-            handle.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleResizeHover(_:))))
-            node.rootView.addSubview(handle)
+            node.resizeHandle.accessibilityIdentifier = model.id.uuidString
+            node.resizeHandle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleResize(_:))))
+            node.resizeHandle.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleResizeHover(_:))))
+            node.rootView.addSubview(node.resizeHandle)
 
             // Tilt strips just outside the left/right edges; the thin line inside shows only while used or hovered
-            for x in [CGFloat(-40), node.baseWidth + 4] {
-                let strip = UIView(frame: CGRect(x: x, y: node.screenHeight * 0.16, width: 36, height: node.screenHeight * 0.62))
+            for strip in node.tiltStrips {
                 strip.accessibilityIdentifier = model.id.uuidString
                 strip.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleTilt(_:))))
                 strip.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleTiltHover(_:))))
-                let line = UIView(frame: CGRect(x: 15.5, y: strip.bounds.midY - 50, width: 5, height: 100))
+                let line = UIView()
                 line.backgroundColor = .systemCyan
                 line.layer.cornerRadius = 2.5
                 line.alpha = 0
@@ -1142,35 +1028,36 @@ struct SpatialAREngineView: UIViewRepresentable {
                 node.rootView.addSubview(strip)
             }
 
-            node.closeBtn.frame = CGRect(x: node.dragPill.frame.minX - 48, y: barY, width: 32, height: 32)
-            node.closeBtn.setImage(UIImage(systemName: "xmark"), for: .normal)
-            node.closeBtn.tintColor = .white
-            node.closeBtn.backgroundColor = UIColor.white.withAlphaComponent(0.18)
-            node.closeBtn.layer.cornerRadius = 16
-            node.closeBtn.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleBtnHover(_:))))
-            node.closeBtn.addAction(UIAction { [weak self] _ in
-                self?.appState.closeWindow(model.id)
-            }, for: .touchUpInside)
-            node.rootView.addSubview(node.closeBtn)
-
-            // Gear on the primary window, Home on the others, in the same spot; attachPrimaryChrome shows the right one.
-            for (btn, icon) in [(node.gearBtn, "gearshape.fill"), (node.homeBtn, "house.fill")] {
-                btn.frame = CGRect(x: node.closeBtn.frame.minX - 40, y: barY, width: 32, height: 32)
-                btn.setImage(UIImage(systemName: icon), for: .normal)
+            // Gear on the primary window, Home on the others, in the same spot; syncFromState shows the right one.
+            let rotateIcon = UIImage(systemName: "rectangle.portrait.rotate") ?? UIImage(systemName: "rotate.right")
+            for (btn, icon, label) in [(node.closeBtn, UIImage(systemName: "xmark"), "Close"),
+                                       (node.gearBtn, UIImage(systemName: "gearshape.fill"), "Home and Settings"),
+                                       (node.homeBtn, UIImage(systemName: "house.fill"), "Make main window"),
+                                       (node.rotateBtn, rotateIcon, "Landscape or portrait")] {
+                btn.setImage(icon, for: .normal)
+                btn.accessibilityLabel = label
                 btn.tintColor = .white
-                btn.backgroundColor = UIColor.white.withAlphaComponent(0.22)
+                btn.backgroundColor = UIColor.white.withAlphaComponent(0.20)
                 btn.layer.cornerRadius = 16
                 btn.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleBtnHover(_:))))
                 node.rootView.addSubview(btn)
             }
-            node.gearBtn.addAction(UIAction { [weak self] _ in self?.toggleSettings() }, for: .touchUpInside)
+            node.closeBtn.addAction(UIAction { [weak self] _ in self?.appState.closeWindow(model.id) }, for: .touchUpInside)
+            node.gearBtn.addAction(UIAction { [weak self] _ in self?.toggleHome() }, for: .touchUpInside)
             node.homeBtn.addAction(UIAction { [weak self] _ in self?.appState.promoteToPrimary(model.id) }, for: .touchUpInside)
+            node.rotateBtn.addAction(UIAction { [weak self, weak node] _ in if let node = node { self?.turn(node) } }, for: .touchUpInside)
+
+            node.layout(size, cornerRadius: node.cornerRadius)
+            node.applyCurve(appState.screenCurve, keyboardFrame: nil)
 
             switch model.kind {
             case .web(let urlStr, let isPortrait):
                 let wv = makeWebView(frame: node.screenWrap.bounds, isPortrait: isPortrait)
                 if let url = URL(string: urlStr) { wv.load(URLRequest(url: url)) }
                 node.webView = wv
+                node.micObserver = wv.observe(\.microphoneCaptureState) { [weak self] _, _ in
+                    DispatchQueue.main.async { self?.updateAudioSession() }
+                }
                 node.screenWrap.addSubview(wv)
 
             case .gallery:
@@ -1193,10 +1080,20 @@ struct SpatialAREngineView: UIViewRepresentable {
                         opts.isNetworkAccessAllowed = true
                         node.photoRequest = PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { [weak self, weak node] avAsset, _, _ in
                             guard let avAsset = avAsset else { return }
+                            let sound = avAsset.tracks(withMediaType: .audio).first
                             DispatchQueue.main.async {
                                 // Closed while loading: don't start a player nobody can stop.
                                 guard let self = self, let node = node, self.nodes[node.model.id] === node else { return }
-                                let player = AVPlayer(playerItem: AVPlayerItem(asset: avAsset))
+                                let item = AVPlayerItem(asset: avAsset)
+                                let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                    kCVPixelBufferWidthKey as String: 32,
+                                    kCVPixelBufferHeightKey as String: 18
+                                ])
+                                item.add(output)
+                                node.videoOutput = output
+                                node.voice = sound.flatMap { SpatialVoice.install(on: item, track: $0) }
+                                let player = AVPlayer(playerItem: item)
                                 let layer = AVPlayerLayer(player: player)
                                 layer.videoGravity = .resizeAspectFill
                                 layer.frame = node.screenWrap.bounds
@@ -1219,15 +1116,67 @@ struct SpatialAREngineView: UIViewRepresentable {
                             targetSize: CGSize(width: 1440, height: 1440),
                             contentMode: .aspectFill,
                             options: opts
-                        ) { [weak iv] img, _ in
-                            DispatchQueue.main.async { iv?.image = img }
+                        ) { [weak iv, weak node] img, _ in
+                            let light = img?.cgImage.flatMap { EdgeLight.color(of: $0) }
+                            DispatchQueue.main.async {
+                                iv?.image = img
+                                if let light = light { node?.lightGoal = light }
+                            }
                         }
                     }
                 }
             }
 
+            node.rotateBtn.isHidden = node.turnableContent == nil
             placeNodeInFront(node)
             return node
+        }
+
+        // MARK: - Landscape / portrait
+        /// Morphs the window between 16:9 and 9:16 around its own centre; the page re-flows once, under a short blur.
+        private func turn(_ node: SpatialWindowNode) {
+            guard let content = node.turnableContent, !node.isMorphing else { return }
+            node.isMorphing = true
+            let old = CGSize(width: node.baseWidth, height: node.screenHeight)
+            let new = old.width > old.height ? SpatialWindowNode.portrait : SpatialWindowNode.landscape
+
+            let cover = UIVisualEffectView(effect: nil)
+            cover.frame = node.screenWrap.bounds
+            cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            cover.isUserInteractionEnabled = false
+            node.screenWrap.addSubview(cover)
+
+            // The 3D surface takes the new size at once, at the same points per metre; the old shape is laid out centred
+            // on it, so nothing moves on screen until the spring starts.
+            UIView.performWithoutAnimation {
+                let radius = node.cornerRadius
+                node.setPlainLook()
+                node.physicalWidth *= Float(new.width / old.width)
+                node.setSize(new)
+                node.layout(old, at: CGPoint(x: (new.width - old.width) * 0.5, y: (new.height - old.height) * 0.5), cornerRadius: radius)
+            }
+            node.invalidate()
+            updateWindows()
+
+            let blurIn = UIViewPropertyAnimator(duration: 0.16, curve: .easeOut) { cover.effect = UIBlurEffect(style: .regular) }
+            blurIn.addCompletion { _ in
+                content.frame = CGRect(origin: .zero, size: new)
+                let blurOut = UIViewPropertyAnimator(duration: 0.3, curve: .easeInOut) { cover.effect = nil }
+                blurOut.addCompletion { _ in cover.removeFromSuperview() }
+                blurOut.startAnimation(afterDelay: 0.3)
+            }
+            blurIn.startAnimation()
+
+            let morph = UIViewPropertyAnimator(duration: 0.6, dampingRatio: 0.82) {
+                node.layout(new, cornerRadius: node.cornerRadius)
+                if self.keyboard.superview === node.rootView { self.placeKeyboard() }
+            }
+            morph.addCompletion { [weak self] _ in
+                node.isMorphing = false
+                guard let self = self else { return }
+                node.applyCurve(self.appState.screenCurve, keyboardFrame: self.keyboardFrame(on: node))
+            }
+            morph.startAnimation()
         }
 
         // MARK: - Gestures (Drag, Resize, Tilt, Bluetooth Mouse Hover)
@@ -1281,6 +1230,8 @@ struct SpatialAREngineView: UIViewRepresentable {
 
             switch gr.state {
             case .began:
+                letGo(node)
+                node.isHeld = true
                 let distance = cameraPosition().map { simd_distance($0, node.worldPos) } ?? 1.65
                 if node.isWallSnapped {
                     // Keep holding on to the wall even if you've stepped back since it was hung.
@@ -1300,7 +1251,36 @@ struct SpatialAREngineView: UIViewRepresentable {
                 drag?.point.y += delta.y
             default:
                 drag = nil
+                node.isHeld = false
                 updatePillGlow(node, dragging: false)
+            }
+        }
+
+        // MARK: - Anchoring
+        /// Takes the window off its anchor, to be moved by hand.
+        private func letGo(_ node: SpatialWindowNode) {
+            if let anc = node.anchor { arView.session.remove(anchor: anc) }
+            node.anchor = nil
+            node.anchorPose = nil
+        }
+
+        /// Hangs every resting window on an ARAnchor at its exact place, and picks up ARKit's corrections to the ones it has.
+        private func followAnchors(_ frame: ARFrame, now: TimeInterval) {
+            guard now - lastAnchorCheck > 0.1, case .normal = frame.camera.trackingState else { return }
+            lastAnchorCheck = now
+            for node in nodes.values where node.anchor == nil && node.goal == nil && !node.isHeld {
+                let c = cos(node.yaw), s = sin(node.yaw)
+                let m = simd_float4x4(SIMD4<Float>(c, 0, -s, 0), SIMD4<Float>(0, 1, 0, 0), SIMD4<Float>(s, 0, c, 0),
+                                      SIMD4<Float>(node.worldPos.x, node.worldPos.y, node.worldPos.z, 1))
+                let anc = ARAnchor(name: node.model.id.uuidString, transform: m)
+                node.anchor = anc
+                arView.session.add(anchor: anc)
+            }
+            for anc in frame.anchors { // planes and room mesh have no name
+                guard let id = anc.name.flatMap(UUID.init(uuidString:)), let node = nodes[id],
+                      node.anchor?.identifier == anc.identifier else { continue }
+                let m = anc.transform
+                node.anchorPose = (SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z), atan2(m.columns.2.x, m.columns.2.z))
             }
         }
 
@@ -1387,7 +1367,6 @@ struct SpatialAREngineView: UIViewRepresentable {
                 resizeStart = (node.userScale, distance)
             case .changed:
                 node.userScale = max(0.50, min(2.20, resizeStart.scale * distance / resizeStart.distance))
-                node.invalidate()
             default:
                 handle.setActive(false)
             }
@@ -1405,11 +1384,14 @@ struct SpatialAREngineView: UIViewRepresentable {
             switch gr.state {
             case .began:
                 activate(node)
+                letGo(node)
+                node.isHeld = true
                 tiltsPitch = abs(delta.y) > abs(delta.x)
                 showTiltLine(gr.view, true)
             case .changed:
                 break
             default:
+                node.isHeld = false
                 showTiltLine(gr.view, false)
                 return
             }
@@ -1429,7 +1411,6 @@ struct SpatialAREngineView: UIViewRepresentable {
                     updatePillGlow(node, dragging: false)
                 }
             }
-            node.invalidate()
         }
 
         @objc private func handleTiltHover(_ gr: UIHoverGestureRecognizer) { showTiltLine(gr.view, isHovering(gr)) }
@@ -1460,11 +1441,14 @@ struct SpatialAREngineView: UIViewRepresentable {
             cfg.preferences.isElementFullscreenEnabled = false
             cfg.userContentController.addUserScript(WKUserScript(source: fullscreenShimJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             cfg.userContentController.addUserScript(WKUserScript(source: injectedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+            cfg.userContentController.addUserScript(WKUserScript(source: webSpatialJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            cfg.userContentController.add(self, name: "spatialAudio")
             cfg.userContentController.add(self, name: "spatialFS")
             cfg.userContentController.add(self, name: "spatialKeyboard")
 
             let wv = WKWebView(frame: frame, configuration: cfg)
             wv.navigationDelegate = self
+            wv.uiDelegate = self
             wv.isOpaque = false
             wv.backgroundColor = .black
             wv.scrollView.backgroundColor = .black
@@ -1475,12 +1459,14 @@ struct SpatialAREngineView: UIViewRepresentable {
         }
 
         private func placeNodeInFront(_ node: SpatialWindowNode) {
+            letGo(node) // followAnchors hangs it again at the new place
             node.blackOffset = .zero
             node.blackYaw = 0
             node.blackPitch = 0
             node.yaw = 0
             node.pitch = 0
             node.goal = nil
+            node.isHeld = false
             node.freeDistance = 1.65
             node.isWallSnapped = false
             updatePillGlow(node, dragging: false)
@@ -1493,12 +1479,6 @@ struct SpatialAREngineView: UIViewRepresentable {
                 node.yaw = simd_length(flat) > 0.1 ? atan2(-flat.x, -flat.z) : 0
                 let offset = node.model.isPrimary ? SIMD3<Float>(0, 0, 0) : (node.basis.right * 0.42 + SIMD3<Float>(0, 0.05, 0))
                 node.worldPos = origin + forward * 1.65 + offset
-
-                var m = matrix_identity_float4x4
-                m.columns.3 = SIMD4<Float>(node.worldPos.x, node.worldPos.y, node.worldPos.z, 1)
-                let anc = ARAnchor(name: node.model.id.uuidString, transform: m)
-                node.anchor = anc
-                arView.session.add(anchor: anc)
             } else {
                 node.worldPos = SIMD3<Float>(0, 0, -1.65)
             }
@@ -1507,15 +1487,13 @@ struct SpatialAREngineView: UIViewRepresentable {
         private func recenterAll() {
             headTracker.recenter()
             drag = nil
-            for node in nodes.values {
-                if let old = node.anchor { arView.session.remove(anchor: old) }
-                placeNodeInFront(node)
-            }
+            nodes.values.forEach { placeNodeInFront($0) }
+            if homeShown { placeNodeInFront(homeNode) }
         }
 
         // MARK: - PC Share QR scan
         private func startPCScan() {
-            appState.showSettings = false
+            appState.showHome = false
             if appState.envMode == .black {
                 envBeforeScan = .black
                 appState.envMode = .ar // camera must run to see the QR
@@ -1577,25 +1555,73 @@ struct SpatialAREngineView: UIViewRepresentable {
             }
         }
 
-        private func toggleSettings() {
-            appState.showSettings.toggle()
-            settingsPanel.sync(from: appState)
-            updateSettingsVisibility()
+        // MARK: - Home
+        private func toggleHome() {
+            appState.showHome.toggle()
+            syncFromState()
         }
 
-        private func updateSettingsVisibility() {
-            let sp = settingsPanel
-            let show = appState.showSettings
-            if show && sp.isHidden {
-                sp.isHidden = false
-                sp.alpha = 0
-                UIView.animate(withDuration: 0.26) { sp.alpha = 1 }
-            } else if !show && !sp.isHidden {
-                UIView.animate(withDuration: 0.22, animations: { sp.alpha = 0 }) { _ in sp.isHidden = true }
+        private func closeHome() {
+            appState.showHome = false
+            syncFromState()
+        }
+
+        private func syncSettings() {
+            let pc = nodes.values.first(where: { $0.pcView != nil })?.pcView
+            home.settings.sync(from: appState, pcStatus: pc?.statusText)
+        }
+
+        /// Blurry fade: what leaves melts into a blur, then what arrives comes out of it. Windows only go transparent,
+        /// they are never hidden or paused, so video and sound keep running behind Home.
+        private func updateHomeVisibility() {
+            let open = appState.showHome
+            guard open != homeShown else { return }
+            homeShown = open
+            if appState.keyboardVisible { appState.keyboardVisible = false }
+            if open {
+                placeNodeInFront(homeNode)
+                // Black mode: in front of where you look now, not where you last recentred.
+                homeNode.blackOffset = CGPoint(x: CGFloat(headTracker.deltaYaw) * leftStage.bounds.width * 1.15,
+                                               y: -CGFloat(headTracker.deltaPitch) * leftStage.bounds.height * 1.15)
+                home.show(.apps)
+                homeStage.isHidden = false
+                cursorWinPt = CGPoint(x: HomePanelView.size.width * 0.5, y: HomePanelView.size.height * 0.5)
+            } else {
+                home.endEditing(true)
             }
+            leftStage.isUserInteractionEnabled = !open
+            homeStage.isUserInteractionEnabled = open
+            veil.isHidden = false
+
+            if homeAnimator?.state == .active { homeAnimator?.stopAnimation(true) } // toggled again mid-fade: carry on from what is on screen
+            let leave = UIViewPropertyAnimator(duration: 0.22, curve: .easeIn) {
+                self.veil.effect = UIBlurEffect(style: .regular)
+                if open { self.leftStage.alpha = 0 } else { self.setHomeVisible(false) }
+            }
+            leave.addCompletion { [weak self] _ in
+                guard let self = self else { return }
+                let arrive = UIViewPropertyAnimator(duration: 0.32, curve: .easeOut) {
+                    self.veil.effect = nil
+                    if open { self.setHomeVisible(true) } else { self.leftStage.alpha = 1 }
+                }
+                arrive.addCompletion { [weak self] _ in
+                    self?.veil.isHidden = true
+                    self?.homeStage.isHidden = !open
+                }
+                self.homeAnimator = arrive
+                arrive.startAnimation()
+            }
+            homeAnimator = leave
+            leave.startAnimation()
+        }
+
+        private func setHomeVisible(_ on: Bool) {
+            home.setShown(on)
+            backBtn.alpha = on ? 1 : 0
         }
 
         private func toggleKeyboard() {
+            if homeShown { return } // Home shows it by itself when a shortcut is being typed
             appState.keyboardVisible.toggle()
             updateKeyboardVisibility()
         }
@@ -1603,6 +1629,7 @@ struct SpatialAREngineView: UIViewRepresentable {
         private func updateKeyboardVisibility() {
             let kb = keyboard
             let show = appState.keyboardVisible
+            if show { placeKeyboard() }
             if show && kb.isHidden {
                 kb.isHidden = false
                 kb.alpha = 0
@@ -1610,37 +1637,131 @@ struct SpatialAREngineView: UIViewRepresentable {
                 UIView.animate(withDuration: 0.22) { kb.alpha = 1 }
             } else if !show && !kb.isHidden {
                 UIView.animate(withDuration: 0.18, animations: { kb.alpha = 0 }) { [weak self] _ in
+                    guard let self = self, !self.appState.keyboardVisible else { return } // opened again meanwhile
                     kb.isHidden = true
-                    self?.refreshShadows()
+                    self.refreshShadows()
                 }
             }
         }
 
-        private func handleSettingsAction(_ action: String) {
+        private func handleHomeAction(_ action: String) {
             switch action {
-            case "done": appState.showSettings = false; syncFromState()
             case "youtube":
-                // Go to the window already on YouTube; otherwise open a new one rather than replace what's playing.
-                if let n = nodes.values.first(where: { $0.webView?.url?.host?.hasSuffix("youtube.com") == true }) {
-                    appState.focus(n.model.id)
-                } else {
-                    appState.openWeb("https://www.youtube.com", title: "YouTube")
-                }
-            case "instagram": appState.openWeb("https://www.instagram.com", title: "Instagram", isPortrait: true)
-            case "spotify": appState.openWeb("https://open.spotify.com", title: "Spotify")
+                openSite("https://www.youtube.com", title: "YouTube") { $0.hasSuffix("youtube.com") && $0 != "music.youtube.com" }
+            case "youtube_music": openSite("https://music.youtube.com", title: "YouTube Music") { $0 == "music.youtube.com" }
             case "gemini": appState.openWeb("https://gemini.google.com", title: "Gemini")
-            case "gallery": appState.openGallery()
+            case "instagram": appState.openWeb("https://www.instagram.com", title: "Instagram", isPortrait: true)
             case "web": appState.openWeb("https://duckduckgo.com", title: "Web")
+            case "gallery": appState.openGallery()
             case "pc_share": startPCScan()
-            case "toggle_env":
-                appState.envMode = (appState.envMode == .ar) ? .black : .ar
-                syncFromState()
-            case "toggle_vr":
-                appState.isVRMode.toggle()
-                syncFromState()
-            case "keyboard": toggleKeyboard()
+            case "toggle_env": appState.envMode = (appState.envMode == .ar) ? .black : .ar
+            case "toggle_vr": appState.isVRMode.toggle()
+            case "ambilight": appState.ambilight.toggle()
+            case "spatial_audio": appState.spatialAudio.toggle()
+            case "mix_audio": appState.mixWebAudio.toggle()
+            case "stabilization":
+                appState.stabilization.toggle()
+                nodes.values.forEach { $0.invalidate() }
+            case "microphone":
+                appState.webMicrophone.toggle()
+                if !appState.webMicrophone { nodes.values.forEach { $0.webView?.setMicrophoneCaptureState(.none, completionHandler: nil) } }
+            case "tilt":
+                appState.tiltEnabled.toggle()
+                if !appState.tiltEnabled {
+                    for node in nodes.values {
+                        node.blackYaw = 0
+                        node.blackPitch = 0
+                        node.pitch = 0
+                    }
+                }
+            case "keyboard":
+                closeHome()
+                toggleKeyboard()
             case "recenter": recenterAll()
             default: break
+            }
+            syncFromState()
+        }
+
+        /// Goes to the window already on that site; otherwise opens a new one rather than replace what's playing.
+        private func openSite(_ url: String, title: String, isHost: (String) -> Bool) {
+            if let n = nodes.values.first(where: { $0.webView?.url?.host.map(isHost) == true }) {
+                appState.focus(n.model.id)
+            } else {
+                appState.openWeb(url, title: title)
+            }
+        }
+
+        // MARK: - Microphone for web pages
+        // The selector is spelled out: if a future SDK changes the Swift signature, WebKit still finds this method.
+        @objc(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:)
+        func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo,
+                     type: WKMediaCaptureType, decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
+            guard type == .microphone else { decisionHandler(.prompt); return } // camera: WebKit asks, as before
+            guard appState.webMicrophone else { decisionHandler(.deny); return }
+            AVAudioSession.sharedInstance().requestRecordPermission { [weak self, weak webView] allowed in
+                DispatchQueue.main.async {
+                    guard allowed, let self = self, let webView = webView else { decisionHandler(.deny); return }
+                    self.micAskedAt = CACurrentMediaTime()
+                    self.updateAudioSession()
+                    if let node = self.windowNode(showing: webView) { self.sendEar(node, node.lastEar) } // out of "mix" before it records
+                    // The window's own page is trusted once the toggle and iOS allow it; a frame inside it still has to ask.
+                    decisionHandler(frame.isMainFrame ? .grant : .prompt)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.updateAudioSession() }
+                }
+            }
+        }
+
+        private var isMicWanted: Bool {
+            CACurrentMediaTime() - micAskedAt < 5 || nodes.values.contains { $0.webView.map { $0.microphoneCaptureState != .none } ?? false }
+        }
+
+        /// Recording session while a page uses the microphone, back to mixable playback as soon as none does.
+        private func updateAudioSession() {
+            let wanted = isMicWanted
+            guard wanted != isMicSession else { return }
+            isMicSession = wanted
+            AppAudio.configure(recording: wanted)
+        }
+
+        // MARK: - 8D sound
+        private func placeSound(of node: SpatialWindowNode, at ear: SIMD3<Float>, now: TimeInterval) {
+            if let voice = node.voice { spatialAudio.update(voice, at: ear, on: appState.spatialAudio, now: now) }
+            guard node.webView != nil else { return }
+            // 20 times a second while a page plays through it, and a slow heartbeat so new pages learn the settings.
+            let since = now - node.lastEarSent
+            guard since > 1 || (node.webIsRouted && since > 0.05 && simd_distance(ear, node.lastEar) > 0.02) else { return }
+            node.lastEarSent = now
+            sendEar(node, ear)
+        }
+
+        private func sendEar(_ node: SpatialWindowNode, _ ear: SIMD3<Float>) {
+            node.lastEar = ear
+            let js = String(format: "window.__spPlace && __spPlace(%.3f,%.3f,%.3f,%@,%@)", ear.x, ear.y, ear.z,
+                            appState.spatialAudio ? "true" : "false", appState.mixWebAudio && !isMicWanted ? "true" : "false")
+            node.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+
+        // MARK: - Ambilight
+        /// About 3 tiny samples a second per window, the next one only after the last has arrived.
+        private func sampleLight(of node: SpatialWindowNode, now: TimeInterval) {
+            guard now >= node.nextLightSample else { return }
+            node.nextLightSample = now + 0.33
+            if let wv = node.webView {
+                node.nextLightSample = now + 3 // in case the page never answers
+                let cfg = WKSnapshotConfiguration()
+                cfg.snapshotWidth = 16
+                cfg.afterScreenUpdates = false
+                wv.takeSnapshot(with: cfg) { [weak node] image, _ in
+                    guard let node = node else { return }
+                    node.nextLightSample = CACurrentMediaTime() + 0.33
+                    if let c = image?.cgImage.flatMap({ EdgeLight.color(of: $0) }) { node.lightGoal = c }
+                }
+            } else if let output = node.videoOutput, let player = node.player {
+                if let frame = output.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: nil),
+                   let c = EdgeLight.color(of: frame) { node.lightGoal = c }
+            } else if let frame = node.pcView?.currentFrame(), let c = EdgeLight.color(of: frame) {
+                node.lightGoal = c
             }
         }
 
@@ -1648,7 +1769,10 @@ struct SpatialAREngineView: UIViewRepresentable {
             if message.name == "spatialFS", let state = message.body as? String {
                 // Grow the window that actually went fullscreen (YouTube, Web, any page), not only the primary.
                 windowNode(showing: message.webView)?.isVideoFullscreenExpanded = (state == "enter")
+            } else if message.name == "spatialAudio" {
+                windowNode(showing: message.webView)?.webIsRouted = true
             } else if message.name == "spatialKeyboard", let dict = message.body as? [String: Any] {
+                guard !homeShown else { return } // a page behind Home must not take the keyboard
                 if let n = windowNode(showing: message.webView) { activate(n) } // type into the window that asked
                 if let val = dict["value"] as? String { keyboard.setPreviewText(val) }
                 appState.keyboardVisible = true
@@ -1658,7 +1782,9 @@ struct SpatialAREngineView: UIViewRepresentable {
 
         /// A new page starts windowed, even if the old one was left in fullscreen.
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-            windowNode(showing: webView)?.isVideoFullscreenExpanded = false
+            guard let node = windowNode(showing: webView) else { return }
+            node.isVideoFullscreenExpanded = false
+            node.webIsRouted = false
         }
 
         private func activeWebNode() -> SpatialWindowNode? {
@@ -1686,7 +1812,7 @@ struct SpatialAREngineView: UIViewRepresentable {
                 self.ps4Controller = c
                 self.appState.ps4Connected = true
                 self.cursorDot.isHidden = false
-                self.settingsPanel.sync(from: self.appState)
+                self.syncSettings()
             }
             NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
                 guard let self = self else { return }
@@ -1703,9 +1829,9 @@ struct SpatialAREngineView: UIViewRepresentable {
 
         private func pollPS4() {
             guard let pad = ps4Controller?.extendedGamepad else { return }
-            // Settings and the keyboard hang on the primary window, so the cursor goes there while either is open.
-            let onPrimary = appState.showSettings || appState.keyboardVisible
-            guard let active = (onPrimary ? nil : appState.activeWindowId.flatMap { nodes[$0] }) ?? primaryNode else { return }
+            // The cursor goes where the action is: Home, then the window with the keyboard, then the active window.
+            let wanted = homeShown ? homeNode : (appState.keyboardVisible ? keyboardNode : appState.activeWindowId.flatMap { nodes[$0] })
+            guard let active = wanted ?? primaryNode else { return }
 
             let reach = cursorBounds(on: active)
             let lx = CGFloat(pad.leftThumbstick.xAxis.value)
@@ -1718,7 +1844,9 @@ struct SpatialAREngineView: UIViewRepresentable {
             cursorWinPt.y = max(reach.minY, min(reach.maxY, cursorWinPt.y))
 
             let ry = CGFloat(pad.rightThumbstick.yAxis.value)
-            if abs(ry) > 0.18, !appState.showSettings, let wv = active.webView {
+            if abs(ry) > 0.18, homeShown {
+                home.scrollGrid(by: -ry * 14)
+            } else if abs(ry) > 0.18, let wv = active.webView {
                 wv.evaluateJavaScript("window.scrollBy(0, \(Int(-ry * 22)));", completionHandler: nil)
             }
 
@@ -1726,7 +1854,7 @@ struct SpatialAREngineView: UIViewRepresentable {
             if now - lastButtonTime > 0.24 {
                 if pad.buttonY.isPressed {
                     lastButtonTime = now
-                    toggleSettings()
+                    toggleHome()
                 } else if pad.buttonX.isPressed {
                     lastButtonTime = now
                     toggleKeyboard()
@@ -1736,7 +1864,8 @@ struct SpatialAREngineView: UIViewRepresentable {
                 } else if pad.buttonB.isPressed {
                     lastButtonTime = now
                     if isScanningQR { cancelPCScan() }
-                    else if appState.showSettings { appState.showSettings = false; syncFromState() }
+                    else if homeShown, home.page == .addShortcut { home.show(.apps) }
+                    else if homeShown { closeHome() }
                     else if appState.keyboardVisible { appState.keyboardVisible = false; syncFromState() }
                     else if active.isVideoFullscreenExpanded { active.webView?.evaluateJavaScript("document.exitFullscreen()", completionHandler: nil) }
                     else { active.webView?.goBack() }
@@ -1756,36 +1885,27 @@ struct SpatialAREngineView: UIViewRepresentable {
 
         /// Everything the PS4 cursor may reach, in the window's own coordinates.
         private func cursorBounds(on node: SpatialWindowNode) -> CGRect {
-            var area = CGRect(x: 0, y: 0, width: node.baseWidth, height: node.screenHeight + 56).union(node.gearBtn.frame)
-            if node.model.isPrimary {
-                if appState.showSettings { area = area.union(settingsPanel.frame) }
-                if appState.keyboardVisible { area = area.union(keyboard.frame) }
-            }
-            return area
+            if node === homeNode { return CGRect(origin: .zero, size: HomePanelView.size).union(backBtn.frame) }
+            let area = CGRect(x: 0, y: 0, width: node.baseWidth, height: node.screenHeight + 56).union(node.rotateBtn.frame)
+            return keyboardFrame(on: node).map { area.union($0) } ?? area
         }
 
         private func performPS4Click(on node: SpatialWindowNode) {
             let pt = cursorWinPt
-            if node.model.isPrimary, !keyboard.isHidden, keyboard.frame.contains(pt) {
-                keyboard.pressAt(localPoint: keyboard.convert(pt, from: node.rootView))
-                return
-            }
-            if node.gearBtn.frame.insetBy(dx: -4, dy: -8).contains(pt) { // Gear and Home share this spot
-                if node.model.isPrimary { toggleSettings() } else { appState.promoteToPrimary(node.model.id) }
-                return
-            }
-            if node.closeBtn.frame.insetBy(dx: -8, dy: -8).contains(pt) {
-                appState.closeWindow(node.model.id)
-                return
-            }
-            if appState.showSettings, node.model.isPrimary {
-                settingsPanel.pressAt(localPoint: settingsPanel.convert(pt, from: node.rootView))
-                return
-            }
             if let wv = node.webView, node.screenWrap.frame.contains(pt) {
                 let js = "var el=document.elementFromPoint(\(pt.x),\(pt.y)); if(el){ el.focus && el.focus(); el.click(); }"
                 wv.evaluateJavaScript(js, completionHandler: nil)
+                return
             }
+            // The round buttons are small for a stick-driven cursor, so near them counts too.
+            if node !== homeNode {
+                for btn in [node.closeBtn, node.gearBtn, node.homeBtn, node.rotateBtn]
+                where !btn.isHidden && btn.frame.insetBy(dx: -4, dy: -8).contains(pt) {
+                    btn.sendActions(for: .touchUpInside)
+                    return
+                }
+            }
+            pressControl(in: node.rootView, at: pt)
         }
 
         private func onTick() {
@@ -1800,64 +1920,94 @@ struct SpatialAREngineView: UIViewRepresentable {
             guard eye.width > 1, eye.height > 1 else { return }
             let now = CACurrentMediaTime()
             let isBlack = (appState.envMode == .black)
+            let orientation = containerView?.window?.windowScene?.interfaceOrientation ?? .landscapeRight
             var view: CameraView?
+            var room: BlackRoom?
+            var roll: Float = 0
             if isBlack {
                 headTracker.update()
+                room = BlackRoom(eye: eye, headYaw: headTracker.deltaYaw, headPitch: headTracker.deltaPitch)
+                roll = headTracker.roll(orientation)
             } else if let frame = arView.session.currentFrame {
-                let orientation = containerView?.window?.windowScene?.interfaceOrientation ?? .landscapeRight
                 let v = CameraView(camera: frame.camera, orientation: orientation, size: eye)
                 updateDrag(v, now: now)
+                followAnchors(frame, now: now)
                 view = v
+            }
+            if homeShown, now - lastHomeSync > 1 { // the PC connection changes on its own
+                lastHomeSync = now
+                syncSettings()
             }
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
 
             for node in nodes.values {
-                let expandTarget: CGFloat = node.isVideoFullscreenExpanded ? 1.48 : 1.0
-                let expanding = abs(expandTarget - node.expand) > 0.002
-                node.expand = expanding ? node.expand + (expandTarget - node.expand) * 0.22 : expandTarget
-                let scale: CGFloat = (appState.isVRMode ? appState.vrScale : 1.0) * node.userScale * node.expand
-                let moving = expanding || node.goal != nil
-
-                let quad: ScreenQuad
-                if isBlack {
-                    let s = min(eye.width / 1180.0, eye.height / 720.0) * scale
-                    let center = CGPoint(
-                        x: eye.width * 0.5 - CGFloat(headTracker.deltaYaw) * eye.width * 1.15 + node.blackOffset.x,
-                        y: eye.height * 0.44 + CGFloat(headTracker.deltaPitch) * eye.height * 1.15 + node.blackOffset.y
-                    )
-                    quad = node.blackQuad(center: center, scale: s)
-                } else {
-                    guard let view = view else { continue }
-                    node.stepTowardGoal(now: now, held: drag?.id == node.model.id)
-                    let halfW = node.physicalWidth * 0.5 * Float(scale)
-                    let halfH = halfW * Float(node.screenHeight / max(node.baseWidth, 1))
-                    guard let q = view.project(center: node.worldPos, basis: node.basis, halfWidth: halfW, halfHeight: halfH) else {
-                        if !node.rootView.isHidden { node.rootView.isHidden = true }
-                        continue
-                    }
-                    quad = q
+                project(node, view: view, room: room, eye: eye, now: now)
+                if let room = room {
+                    let p = room.position(offset: node.blackOffset)
+                    placeSound(of: node, at: room.earPosition(p, roll: roll), now: now)
+                    updateLight(of: node, at: p, in: room, now: now)
+                } else if let view = view {
+                    placeSound(of: node, at: view.earPosition(node.worldPos), now: now)
+                    node.light = SpatialWindowNode.white
+                    node.showLight()
                 }
-                if node.rootView.isHidden { node.rootView.isHidden = false }
-
-                // Hysteresis deadband (0.75pt / 2.2pt) on max corner movement: no homography, no layer write.
-                // Black mode has no camera noise to hide, so it only skips frames that are truly unchanged.
-                if !moving, let last = node.lastQuad {
-                    let limit: CGFloat = isBlack ? 0.05 : (node.isLocked ? 2.2 : 0.75)
-                    if quad.maxDelta(to: last) < limit {
-                        node.isLocked = true
-                        continue
-                    }
-                }
-                node.isLocked = false
-                node.lastQuad = quad
-                if let m = HomographySolver.computeTransform(width: node.baseWidth, height: node.screenHeight, quad: quad) {
-                    node.rootView.layer.transform = m
-                }
+            }
+            if !homeStage.isHidden {
+                project(homeNode, view: view, room: room, eye: eye, now: now)
             }
 
             CATransaction.commit()
+        }
+
+        /// Colours the glow around the window and its pool on the floor, and keeps the pool right under it.
+        private func updateLight(of node: SpatialWindowNode, at p: SIMD3<Float>, in room: BlackRoom, now: TimeInterval) {
+            if appState.ambilight && !homeShown { sampleLight(of: node, now: now) }
+            let goal = appState.ambilight ? node.lightGoal : SpatialWindowNode.white
+            node.light += (goal - node.light) * 0.06 // about a third of a second: no flicker on cuts
+            node.showLight()
+            let width = node.physicalWidth * Float(windowScale(node))
+            let height = width * Float(node.screenHeight / node.baseWidth)
+            leftGlowFloor.update(node.model.id, place: homeShown ? nil : room.pool(under: p, width: width, height: height), color: node.light)
+        }
+
+        private func windowScale(_ node: SpatialWindowNode) -> CGFloat {
+            (appState.isVRMode ? appState.vrScale : 1.0) * node.userScale * node.expand
+        }
+
+        /// Puts a window (or Home) where it belongs on screen this frame.
+        private func project(_ node: SpatialWindowNode, view: CameraView?, room: BlackRoom?, eye: CGSize, now: TimeInterval) {
+            let expandTarget: CGFloat = node.isVideoFullscreenExpanded ? 1.48 : 1.0
+            let expanding = abs(expandTarget - node.expand) > 0.002
+            node.expand = expanding ? node.expand + (expandTarget - node.expand) * 0.22 : expandTarget
+            let scale = windowScale(node)
+
+            var quad: ScreenQuad
+            if let room = room {
+                let s = min(eye.width / 1180.0, eye.height / 720.0) * scale
+                quad = node.blackQuad(center: room.center(offset: node.blackOffset), scale: s)
+            } else {
+                guard let view = view else { return }
+                node.stepTowardGoal(now: now, held: drag?.id == node.model.id)
+                node.stepTowardAnchor()
+                let halfW = node.physicalWidth * 0.5 * Float(scale)
+                let halfH = halfW * Float(node.screenHeight / max(node.baseWidth, 1))
+                guard let q = view.project(center: node.worldPos, basis: node.basis, halfWidth: halfW, halfHeight: halfH) else {
+                    if !node.rootView.isHidden { node.rootView.isHidden = true }
+                    node.invalidate()
+                    return
+                }
+                quad = q
+            }
+            if node.rootView.isHidden { node.rootView.isHidden = false }
+
+            if appState.stabilization { quad = node.steady.filter(quad, at: now) }
+            if let last = node.lastQuad, quad.maxDelta(to: last) < 0.05 { return } // unchanged: no homography, no layer write
+            node.lastQuad = quad
+            if let m = HomographySolver.computeTransform(width: node.baseWidth, height: node.screenHeight, quad: quad) {
+                node.rootView.layer.transform = m
+            }
         }
     }
 }

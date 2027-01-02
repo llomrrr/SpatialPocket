@@ -37,6 +37,15 @@ final class PCStreamView: UIView {
         statusLabel.frame = bounds.insetBy(dx: 24, dy: 0)
     }
 
+    /// For Settings: what the window says, or that the picture is live.
+    var statusText: String { statusLabel.isHidden ? "Connected, showing your PC" : (statusLabel.text ?? "Connecting to PC…") }
+
+    /// The picture on screen, for the ambilight. nil before iOS 17.4, where it can't be read back: the light stays white.
+    func currentFrame() -> CVPixelBuffer? {
+        guard #available(iOS 17.4, *) else { return nil }
+        return client.displayLayer.sampleBufferRenderer.copyDisplayedPixelBuffer()
+    }
+
     /// Must be called when the window closes, or the socket keeps running.
     func stop() { client.stop() }
 }
